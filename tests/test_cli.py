@@ -37,3 +37,22 @@ def test_cli_subcommand_dispatch():
     # Test socket-health bind probe on an ephemeral local port
     res = main(["socket-health", "--bind-host", "127.0.0.1"])
     assert res == 0
+
+
+def test_cli_forwards_subcommand_arguments(monkeypatch, capsys):
+    """Verify subcommand flags such as --domain are forwarded rather than dropped."""
+    from network_protocol_auditor.tools import dns_resolver_benchmark as mod
+
+    monkeypatch.setattr(
+        mod,
+        "execute_dns_resolver_benchmark",
+        lambda domain="example.com", **kwargs: {
+            "target_domain": domain,
+            "rankings": [],
+            "fastest_resolver": None,
+        },
+    )
+    res = main(["dns-benchmark", "--domain", "github.com"])
+    assert res == 0
+    captured = capsys.readouterr()
+    assert "github.com" in captured.out

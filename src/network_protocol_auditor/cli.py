@@ -136,8 +136,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return 0
 
-    args, remaining = parser.parse_known_args(argv)
-
     handlers = {
         "smtp-deliverability": main_smtp_checker,
         "dnsbl-reputation": main_dnsbl,
@@ -151,11 +149,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "pcap-analyzer": main_pcap,
     }
 
-    handler = handlers.get(args.subcommand)
+    handler = handlers.get(argv[0])
     if handler:
-        return handler(remaining)
+        return handler(argv[1:])
 
-    parser.print_help()
+    parser.parse_args(argv)
     return 0
 
 

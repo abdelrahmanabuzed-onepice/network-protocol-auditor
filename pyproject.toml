@@ -19,7 +19,10 @@ classifiers = [
     "Topic :: System :: Networking",
     "Topic :: System :: Networking :: Monitoring",
 ]
-dependencies = []
+dependencies = [
+    "dnspython>=2.4.0",
+    "psutil>=5.9.0",
+]
 
 [project.scripts]
 netprotocol-cli = "network_protocol_auditor.cli:main"
