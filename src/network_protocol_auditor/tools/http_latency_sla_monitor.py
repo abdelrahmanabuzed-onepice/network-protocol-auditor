@@ -51,6 +51,8 @@ def execute_http_latency_sla_monitor(
     }
 
     t_start = time.perf_counter()
+    raw_sock: Optional[socket.socket] = None
+    conn_sock: Optional[socket.socket] = None
 
     try:
         # Phase 1: DNS Lookup
@@ -62,11 +64,11 @@ def execute_http_latency_sla_monitor(
         # Phase 2: TCP Connect
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         raw_sock.settimeout(timeout)
+        conn_sock = raw_sock
         t_tcp_start = time.perf_counter()
         raw_sock.connect((target_ip, port))
         metrics["tcp_connect_ms"] = round((time.perf_counter() - t_tcp_start) * 1000.0, 2)
 
-        conn_sock = raw_sock
         # Phase 3: TLS Handshake (if HTTPS)
         if scheme == "https":
             ctx = ssl.create_default_context()
@@ -98,8 +100,6 @@ def execute_http_latency_sla_monitor(
             received.extend(chunk)
         metrics["transfer_ms"] = round((time.perf_counter() - t_transfer_start) * 1000.0, 2)
 
-        conn_sock.close()
-
         # Parse HTTP status code from header
         response_text = received.decode("iso-8859-1", errors="replace")
         first_line = response_text.split("\r\n", 1)[0]
@@ -121,6 +121,13 @@ def execute_http_latency_sla_monitor(
         metrics["error"] = str(exc)
         metrics["total_latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
         metrics["sla_met"] = False
+    finally:
+        for sock in (conn_sock, raw_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     return metrics
 
