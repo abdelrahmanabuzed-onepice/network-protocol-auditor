@@ -83,6 +83,78 @@ def _extract_header_posture(response_text: str) -> Dict[str, Any]:
         "x_content_type_options": headers.get("x-content-type-options"),
         "x_frame_options": headers.get("x-frame-options"),
         "referrer_policy": headers.get("referrer-policy"),
+        "cors_allow_origin": headers.get("access-control-allow-origin"),
+        "cors_allow_credentials": (headers.get("access-control-allow-credentials") or "").lower() == "true",
+    }
+
+
+def evaluate_http_tls_posture(
+    scheme: str,
+    header_posture: Dict[str, Any],
+    tls_version: Optional[str] = None,
+    cert_days_remaining: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Grade defensive HTTP/TLS configuration without executing intrusive payloads."""
+    score = 100
+    findings: List[str] = []
+    weak_tls = bool(tls_version and tls_version.upper() in {"SSLV2", "SSLV3", "TLSV1", "TLSV1.0", "TLSV1.1"})
+    cert_expired = (cert_days_remaining <= 0) if cert_days_remaining is not None else None
+    cors_wildcard_credentials = (
+        header_posture.get("cors_allow_origin") == "*"
+        and header_posture.get("cors_allow_credentials") is True
+    )
+    hsts_missing_on_https = scheme == "https" and not header_posture.get("hsts_present")
+
+    if scheme == "http":
+        score -= 20
+        findings.append("Endpoint served over unencrypted HTTP; migrate to HTTPS.")
+    if weak_tls:
+        score -= 30
+        findings.append(f"Deprecated TLS protocol negotiated ({tls_version}); enforce TLSv1.2+.")
+    if cert_expired is True:
+        score -= 35
+        findings.append("X.509 certificate is expired.")
+    elif cert_days_remaining is not None and cert_days_remaining < 14:
+        score -= 10
+        findings.append(f"X.509 certificate expires soon ({cert_days_remaining} days remaining).")
+    if hsts_missing_on_https:
+        score -= 15
+        findings.append("Missing Strict-Transport-Security header on HTTPS endpoint.")
+    if not header_posture.get("csp_present"):
+        score -= 15
+        findings.append("Missing Content-Security-Policy header.")
+    if (header_posture.get("x_content_type_options") or "").lower() != "nosniff":
+        score -= 10
+        findings.append("Missing X-Content-Type-Options: nosniff header.")
+    if not header_posture.get("x_frame_options"):
+        score -= 10
+        findings.append("Missing X-Frame-Options clickjacking guard.")
+    if cors_wildcard_credentials:
+        score -= 25
+        findings.append("Unsafe CORS policy: Access-Control-Allow-Origin: * with Allow-Credentials: true.")
+
+    score = max(0, score)
+    if score >= 95:
+        grade = "A+"
+    elif score >= 85:
+        grade = "A"
+    elif score >= 75:
+        grade = "B"
+    elif score >= 60:
+        grade = "C"
+    elif score >= 45:
+        grade = "D"
+    else:
+        grade = "F"
+
+    return {
+        "score": score,
+        "grade": grade,
+        "weak_tls": weak_tls,
+        "cert_expired": cert_expired,
+        "cors_wildcard_credentials": cors_wildcard_credentials,
+        "hsts_missing_on_https": hsts_missing_on_https,
+        "findings": findings,
     }
 
 
@@ -150,6 +222,7 @@ def execute_http_latency_sla_monitor(
         "response_truncated": False,
         "status_code": None,
         "security_headers": {},
+        "security_posture": {},
         "sla_total_target_ms": sla_total_ms,
         "sla_ttfb_target_ms": sla_ttfb_ms,
         "sla_met": False,
@@ -232,6 +305,12 @@ def execute_http_latency_sla_monitor(
         if len(parts) >= 2 and parts[1].isdigit():
             metrics["status_code"] = int(parts[1])
         metrics["security_headers"] = _extract_header_posture(response_text)
+        metrics["security_posture"] = evaluate_http_tls_posture(
+            scheme=scheme,
+            header_posture=metrics["security_headers"],
+            tls_version=metrics["tls_version"],
+            cert_days_remaining=metrics["cert_days_remaining"],
+        )
 
         total_elapsed = (time.perf_counter() - t_start) * 1000.0
         metrics["total_latency_ms"] = round(total_elapsed, 2)

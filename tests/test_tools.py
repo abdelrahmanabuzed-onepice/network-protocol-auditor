@@ -676,5 +676,82 @@ def test_spf_lookup_limit_null_mx_filter_and_http_response_byte_cap(monkeypatch)
         t.join(timeout=1.0)
 
 
+def test_privacy_prose_json_linux_home_unspecified_and_http_tls_posture():
+    """Verify prose-safe redaction, Linux paths, 0.0.0.0 bind safety, and HTTP/TLS security grading."""
+    import threading
+    from network_protocol_auditor.tools.http_latency_sla_monitor import evaluate_http_tls_posture
+
+    raw = (
+        "Token bucket ok; Basic docs ready; bind=0.0.0.0:8080; home=/home/abdelrahman/logs; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 Authorization: raw_hdr_2 "
+        "ci=ghs_serviceToken1234 pat=github_pat_1234567890abcd hf=hf_abcdef123456"
+    )
+    once = sanitize_protocol_text(raw)
+    assert sanitize_protocol_text(once) == once
+    assert "Token bucket ok" in once
+    assert "Basic docs ready" in once
+    assert "bind=0.0.0.0:8080" in once
+    assert "/home/[REDACTED-USER]/logs" in once
+    assert "abdelrahman" not in once
+    assert "--password=\"[REDACTED-SECRET]\"" in once
+    assert "\"client_secret\": \"[REDACTED-SECRET]\"" in once
+    assert "\"Proxy-Authorization\": \"Basic [REDACTED-SECRET]\"" in once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "raw_hdr_2", "ghs_serviceToken1234", "github_pat_1234567890abcd", "hf_abcdef123456"):
+        assert leaked not in once
+
+    weak_posture = evaluate_http_tls_posture(
+        scheme="https",
+        header_posture={"cors_allow_origin": "*", "cors_allow_credentials": True},
+        tls_version="TLSv1.1",
+        cert_days_remaining=-2,
+    )
+    assert weak_posture["weak_tls"] is True
+    assert weak_posture["cert_expired"] is True
+    assert weak_posture["cors_wildcard_credentials"] is True
+    assert weak_posture["hsts_missing_on_https"] is True
+    assert weak_posture["grade"] == "F"
+
+    strong_posture = evaluate_http_tls_posture(
+        scheme="https",
+        header_posture={
+            "hsts_present": True,
+            "csp_present": True,
+            "x_content_type_options": "nosniff",
+            "x_frame_options": "DENY",
+        },
+        tls_version="TLSv1.3",
+        cert_days_remaining=60,
+    )
+    assert strong_posture["grade"] == "A+"
+    assert strong_posture["findings"] == []
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_cors():
+        conn, _ = srv.accept()
+        with conn:
+            _ = conn.recv(1024)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Access-Control-Allow-Origin: *\r\n"
+                b"Access-Control-Allow-Credentials: true\r\n"
+                b"Connection: close\r\n\r\nok"
+            )
+
+    t = threading.Thread(target=_serve_cors, daemon=True)
+    t.start()
+    try:
+        res = execute_http_latency_sla_monitor(f"http://127.0.0.1:{port}/cors", timeout=2.0)
+        assert res["security_posture"]["cors_wildcard_credentials"] is True
+        assert any("CORS" in msg for msg in res["security_posture"]["findings"])
+    finally:
+        srv.close()
+        t.join(timeout=1.0)
+
+
 
 
