@@ -2,29 +2,121 @@
 
 Deconstructs HTTP request lifecycle timings into discrete phases:
 DNS resolution, TCP connection, TLS handshake, Time to First Byte (TTFB),
-and response transfer.
+response transfer, certificate validity, and defensive HTTP header posture.
 """
 
-import sys
-import ssl
-import time
-import socket
+from __future__ import annotations
+
 import argparse
+import datetime as dt
+import logging
+import socket
+import ssl
+import sys
+import time
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
-from typing import Dict, Any, Optional, List
+
+from network_protocol_auditor.tools._privacy import (
+    redact_target_ip,
+    sanitize_protocol_text,
+)
+
+logger = logging.getLogger(__name__)
+
+_TLS_PROXY_ISSUERS = (
+    ("avast", "Avast Web/Mail Shield"),
+    ("avg", "AVG Web Shield"),
+    ("kaspersky", "Kaspersky Anti-Virus Proxy"),
+    ("bitdefender", "Bitdefender TLS Shield"),
+    ("eset", "ESET SSL Protocol Filtering"),
+    ("zscaler", "Zscaler Cloud Proxy"),
+    ("netskope", "Netskope TLS Proxy"),
+    ("fortinet", "Fortinet SSL Inspection"),
+    ("fiddler", "Fiddler Root CA"),
+)
+
+
+def _detect_tls_interception(cert: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Check whether peer X.509 certificate issuer indicates a local/corporate TLS proxy."""
+    if not cert:
+        return {"tls_interception_detected": False, "tls_interception_vendor": None}
+    issuer_parts: List[str] = []
+    for rdn in cert.get("issuer", ()):
+        for _k, v in rdn:
+            issuer_parts.append(str(v))
+    issuer_text = " ".join(issuer_parts).lower()
+    for token, vendor in _TLS_PROXY_ISSUERS:
+        if token in issuer_text:
+            return {"tls_interception_detected": True, "tls_interception_vendor": vendor}
+    return {"tls_interception_detected": False, "tls_interception_vendor": None}
+
+
+def _extract_cert_expiry_days(cert: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Compute days remaining on X.509 certificate notAfter timestamp."""
+    if not cert or "notAfter" not in cert:
+        return None
+    raw = str(cert["notAfter"])
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
+        try:
+            expiry = dt.datetime.strptime(raw, fmt).replace(tzinfo=dt.timezone.utc)
+            now = dt.datetime.now(dt.timezone.utc)
+            return int((expiry - now).total_seconds() // 86400)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_header_posture(response_text: str) -> Dict[str, Any]:
+    """Extract defensive HTTP header telemetry from the HTTP response head."""
+    head = response_text.split("\r\n\r\n", 1)[0]
+    headers: Dict[str, str] = {}
+    for line in head.splitlines()[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        headers[k.strip().lower()] = sanitize_protocol_text(v.strip())
+    return {
+        "server": headers.get("server"),
+        "hsts_present": "strict-transport-security" in headers,
+        "csp_present": "content-security-policy" in headers,
+        "x_content_type_options": headers.get("x-content-type-options"),
+        "x_frame_options": headers.get("x-frame-options"),
+        "referrer_policy": headers.get("referrer-policy"),
+    }
+
+
+def _strip_url_userinfo(raw_url: str) -> str:
+    """Remove any embedded credentials in URL before parsing or output."""
+    parsed = urlparse(raw_url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    out = f"{parsed.scheme}://{netloc}{parsed.path or '/'}"
+    if parsed.query:
+        out += f"?{parsed.query}"
+    return out
 
 
 def execute_http_latency_sla_monitor(
     url: str,
     sla_total_ms: float = 1000.0,
     sla_ttfb_ms: float = 500.0,
-    timeout: float = 10.0
+    timeout: float = 10.0,
+    max_bytes: int = 2_097_152,
 ) -> Dict[str, Any]:
-    """Measure detailed HTTP latency breakdown and verify SLA thresholds."""
+    """Measure detailed HTTP latency breakdown, TLS metadata, and SLA thresholds."""
+    # Validate raw input before urlparse/urlsplit, because Python 3.11+ silently strips \r/\n/\t.
+    low_raw = url.lower()
+    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
+
     if not url.startswith(("http://", "https://")):
         url = f"https://{url}"
 
-    parsed = urlparse(url)
+    clean_url = _strip_url_userinfo(url)
+    parsed = urlparse(clean_url)
     scheme = parsed.scheme.lower()
     hostname = parsed.hostname or "localhost"
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -32,18 +124,32 @@ def execute_http_latency_sla_monitor(
     if parsed.query:
         path += f"?{parsed.query}"
 
+    if any(ch in hostname or ch in path or ch in clean_url for ch in ("\r", "\n", "\x00")):
+        raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
+
+    safe_host = redact_target_ip(hostname)
+    safe_url = sanitize_protocol_text(clean_url)
+
     metrics: Dict[str, Any] = {
-        "url": url,
+        "url": safe_url,
         "scheme": scheme,
-        "host": hostname,
+        "host": safe_host,
         "port": port,
         "dns_lookup_ms": 0.0,
         "tcp_connect_ms": 0.0,
         "tls_handshake_ms": 0.0,
+        "tls_version": None,
+        "tls_cipher": None,
+        "cert_days_remaining": None,
+        "tls_interception_detected": False,
+        "tls_interception_vendor": None,
         "ttfb_ms": 0.0,
         "transfer_ms": 0.0,
         "total_latency_ms": 0.0,
+        "bytes_received": 0,
+        "response_truncated": False,
         "status_code": None,
+        "security_headers": {},
         "sla_total_target_ms": sla_total_ms,
         "sla_ttfb_target_ms": sla_ttfb_ms,
         "sla_met": False,
@@ -57,16 +163,16 @@ def execute_http_latency_sla_monitor(
     try:
         # Phase 1: DNS Lookup
         t_dns_start = time.perf_counter()
-        addr_info = socket.getaddrinfo(hostname, port, socket.AF_INET, socket.SOCK_STREAM)
-        target_ip = addr_info[0][4][0]
+        addr_info = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        family, socktype, proto, _canonname, sockaddr = addr_info[0]
         metrics["dns_lookup_ms"] = round((time.perf_counter() - t_dns_start) * 1000.0, 2)
 
         # Phase 2: TCP Connect
-        raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw_sock = socket.socket(family, socktype, proto)
         raw_sock.settimeout(timeout)
         conn_sock = raw_sock
         t_tcp_start = time.perf_counter()
-        raw_sock.connect((target_ip, port))
+        raw_sock.connect(sockaddr)
         metrics["tcp_connect_ms"] = round((time.perf_counter() - t_tcp_start) * 1000.0, 2)
 
         # Phase 3: TLS Handshake (if HTTPS)
@@ -75,11 +181,21 @@ def execute_http_latency_sla_monitor(
             t_tls_start = time.perf_counter()
             conn_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
             metrics["tls_handshake_ms"] = round((time.perf_counter() - t_tls_start) * 1000.0, 2)
+            metrics["tls_version"] = conn_sock.version()
+            cipher_info = conn_sock.cipher()
+            metrics["tls_cipher"] = cipher_info[0] if cipher_info else None
+            peer_cert = conn_sock.getpeercert()
+            metrics["cert_days_remaining"] = _extract_cert_expiry_days(peer_cert)
+            metrics.update(_detect_tls_interception(peer_cert))
 
-        # Phase 4: Request send and TTFB
+        # Phase 4: Request send and TTFB (preserve non-default port in Host header)
+        default_port = 443 if scheme == "https" else 80
+        host_header = hostname if ":" not in hostname else f"[{hostname}]"
+        if port != default_port:
+            host_header = f"{host_header}:{port}"
         request_headers = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {hostname}\r\n"
+            f"Host: {host_header}\r\n"
             f"User-Agent: NetProtocolAuditor/1.0\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("utf-8")
@@ -90,35 +206,45 @@ def execute_http_latency_sla_monitor(
         first_chunk = conn_sock.recv(1)
         metrics["ttfb_ms"] = round((time.perf_counter() - t_req_start) * 1000.0, 2)
 
-        # Phase 5: Transfer remainder
+        # Phase 5: Transfer remainder (bounded to prevent memory exhaustion DoS)
         t_transfer_start = time.perf_counter()
-        received = bytearray(first_chunk)
-        while True:
-            chunk = conn_sock.recv(4096)
-            if not chunk:
-                break
-            received.extend(chunk)
+        cap = max(1, int(max_bytes))
+        received = bytearray(first_chunk[:cap])
+        if len(received) >= cap and first_chunk:
+            metrics["response_truncated"] = True
+        else:
+            while True:
+                remaining = cap - len(received)
+                if remaining <= 0:
+                    metrics["response_truncated"] = True
+                    break
+                chunk = conn_sock.recv(min(4096, remaining))
+                if not chunk:
+                    break
+                received.extend(chunk)
+        metrics["bytes_received"] = len(received)
         metrics["transfer_ms"] = round((time.perf_counter() - t_transfer_start) * 1000.0, 2)
 
-        # Parse HTTP status code from header
+        # Parse HTTP status code and security headers
         response_text = received.decode("iso-8859-1", errors="replace")
         first_line = response_text.split("\r\n", 1)[0]
         parts = first_line.split(" ", 2)
         if len(parts) >= 2 and parts[1].isdigit():
             metrics["status_code"] = int(parts[1])
+        metrics["security_headers"] = _extract_header_posture(response_text)
 
         total_elapsed = (time.perf_counter() - t_start) * 1000.0
         metrics["total_latency_ms"] = round(total_elapsed, 2)
 
-        # SLA Compliance verification
-        sla_pass = (
+        metrics["sla_met"] = (
             metrics["total_latency_ms"] <= sla_total_ms
             and metrics["ttfb_ms"] <= sla_ttfb_ms
         )
-        metrics["sla_met"] = sla_pass
 
     except Exception as exc:
-        metrics["error"] = str(exc)
+        safe_err = sanitize_protocol_text(str(exc))
+        logger.debug("HTTP latency probe failed for %s: %s", safe_host, safe_err)
+        metrics["error"] = safe_err
         metrics["total_latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
         metrics["sla_met"] = False
     finally:
@@ -158,13 +284,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Status Code: {res['status_code']}")
     print(f"DNS Resolution: {res['dns_lookup_ms']} ms")
     print(f"TCP Connect:    {res['tcp_connect_ms']} ms")
-    if res['scheme'] == 'https':
+    if res["scheme"] == "https":
         print(f"TLS Handshake:  {res['tls_handshake_ms']} ms")
+        if res.get("tls_version"):
+            print(f"TLS Version:    {res['tls_version']} (Days left: {res.get('cert_days_remaining')})")
     print(f"TTFB:           {res['ttfb_ms']} ms")
     print(f"Transfer:       {res['transfer_ms']} ms")
     print(f"Total Latency:  {res['total_latency_ms']} ms")
     print(f"SLA Status:     {'MET' if res['sla_met'] else 'BREACHED'}")
-    if res['error']:
+    if res["error"]:
         print(f"Error: {res['error']}")
     return 0
 

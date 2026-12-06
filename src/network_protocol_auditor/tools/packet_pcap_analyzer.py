@@ -55,7 +55,12 @@ def parse_pcap_stream(file_bytes: bytes, top_n: int = 5) -> Dict[str, Any]:
             eth_proto = struct.unpack("!H", pkt_data[12:14])[0]
             # IPv4
             if eth_proto == 0x0800 and len(pkt_data) >= 34:
-                ip_header = pkt_data[14:34]
+                ihl_bytes = (pkt_data[14] & 0x0F) * 4
+                if ihl_bytes < 20 or (14 + ihl_bytes) > len(pkt_data):
+                    protocols["Malformed-IPv4"] += 1
+                    continue
+
+                ip_header = pkt_data[14:14 + ihl_bytes]
                 ip_proto = ip_header[9]
                 src_ip = socket.inet_ntoa(ip_header[12:16])
                 dst_ip = socket.inet_ntoa(ip_header[16:20])
@@ -65,15 +70,16 @@ def parse_pcap_stream(file_bytes: bytes, top_n: int = 5) -> Dict[str, Any]:
                 conv_key = " <-> ".join(sorted([src_ip, dst_ip]))
                 conversations[conv_key] += 1
 
+                l4_offset = 14 + ihl_bytes
                 if ip_proto == 6:
                     protocols["TCP"] += 1
-                    if len(pkt_data) >= 38:
-                        dport = struct.unpack("!H", pkt_data[36:38])[0]
+                    if len(pkt_data) >= l4_offset + 4:
+                        dport = struct.unpack("!H", pkt_data[l4_offset + 2:l4_offset + 4])[0]
                         dest_ports[dport] += 1
                 elif ip_proto == 17:
                     protocols["UDP"] += 1
-                    if len(pkt_data) >= 38:
-                        dport = struct.unpack("!H", pkt_data[36:38])[0]
+                    if len(pkt_data) >= l4_offset + 4:
+                        dport = struct.unpack("!H", pkt_data[l4_offset + 2:l4_offset + 4])[0]
                         dest_ports[dport] += 1
                 elif ip_proto == 1:
                     protocols["ICMP"] += 1

@@ -4,11 +4,35 @@ Negotiates RFC 1928 and RFC 1929 SOCKS5 handshakes, tests authentication,
 and validates TCP tunnel egress connectivity.
 """
 
-import sys
+from __future__ import annotations
+
+import argparse
+import logging
 import socket
 import struct
-import argparse
-from typing import Dict, Any, Optional, List
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+from network_protocol_auditor.tools._privacy import (
+    redact_public_ips_in_text,
+    redact_target_ip,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    """Receive exact byte count or short-read cleanly on EOF."""
+    chunks: List[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def execute_socks5_proxy_rotator_probe(
@@ -20,37 +44,58 @@ def execute_socks5_proxy_rotator_probe(
     target_port: int = 80,
     timeout: float = 5.0,
 ) -> Dict[str, Any]:
-    """Probe SOCKS5 proxy handshake, authentication, and forwarding readiness."""
+    """Probe SOCKS5 proxy handshake, authentication, bound egress address, and IPv4/IPv6 tunnel."""
+    for field_val in (proxy_host or "", target_host or ""):
+        if any(ch in field_val for ch in ("\r", "\n", "\x00")):
+            return {
+                "proxy_host": "[INVALID]",
+                "proxy_port": proxy_port,
+                "handshake_success": False,
+                "auth_method_negotiated": None,
+                "auth_success": False,
+                "tunnel_established": False,
+                "egress_ip": None,
+                "bound_port": None,
+                "latency_ms": 0.0,
+                "details": [],
+                "error": "Host contains forbidden control characters (CRLF/NUL).",
+            }
+
+    safe_proxy_host = redact_target_ip(proxy_host)
     result: Dict[str, Any] = {
-        "proxy_host": proxy_host,
+        "proxy_host": safe_proxy_host,
         "proxy_port": proxy_port,
         "handshake_success": False,
         "auth_method_negotiated": None,
         "auth_success": False,
         "tunnel_established": False,
         "egress_ip": None,
+        "bound_port": None,
         "latency_ms": 0.0,
         "details": [],
         "error": None,
     }
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    if not (1 <= proxy_port <= 65535) or not (1 <= target_port <= 65535):
+        result["error"] = "Ports must be between 1 and 65535."
+        return result
+
+    t_start = time.perf_counter()
+    clean_proxy = proxy_host.strip().strip("[]")
+    sock: Optional[socket.socket] = None
 
     try:
-        sock.connect((proxy_host, proxy_port))
-        result["details"].append(f"Connected to proxy socket at {proxy_host}:{proxy_port}")
+        sock = socket.create_connection((clean_proxy, proxy_port), timeout=timeout)
+        sock.settimeout(timeout)
+        result["details"].append(f"Connected to proxy socket at {safe_proxy_host}:{proxy_port}")
 
         # Negotiate methods: 0x00 = No Auth, 0x02 = Username/Password
         if username and password:
-            # Offer No Auth (0x00) and User/Pass (0x02)
             sock.sendall(b"\x05\x02\x00\x02")
         else:
-            # Offer No Auth (0x00)
             sock.sendall(b"\x05\x01\x00")
 
-        # Receive method selection
-        resp = sock.recv(2)
+        resp = _recv_exact(sock, 2)
         if len(resp) < 2 or resp[0] != 5:
             raise ConnectionError(f"Invalid SOCKS5 version response from proxy: {resp!r}")
 
@@ -68,11 +113,13 @@ def execute_socks5_proxy_rotator_probe(
                 raise ValueError("Proxy demanded username/password authentication, but none provided.")
             u_bytes = username.encode("utf-8")
             p_bytes = password.encode("utf-8")
+            if len(u_bytes) > 255 or len(p_bytes) > 255:
+                raise ValueError("RFC 1929 limits SOCKS5 username and password to 255 UTF-8 bytes.")
             auth_payload = (
                 b"\x01" + bytes([len(u_bytes)]) + u_bytes + bytes([len(p_bytes)]) + p_bytes
             )
             sock.sendall(auth_payload)
-            auth_resp = sock.recv(2)
+            auth_resp = _recv_exact(sock, 2)
             if len(auth_resp) < 2 or auth_resp[1] != 0:
                 raise ConnectionError(f"SOCKS5 authentication failed with status: {auth_resp!r}")
             result["auth_success"] = True
@@ -81,31 +128,70 @@ def execute_socks5_proxy_rotator_probe(
             result["auth_success"] = True
             result["details"].append("SOCKS5 anonymous authentication accepted.")
 
-        # Request TCP CONNECT tunnel (CMD=0x01, RSV=0x00)
-        # Check if target_host is an IPv4 or domain
-        try:
-            target_ip_bytes = socket.inet_aton(target_host)
-            # ATYP = 0x01 (IPv4)
-            cmd_packet = b"\x05\x01\x00\x01" + target_ip_bytes + struct.pack("!H", target_port)
-        except OSError:
-            # ATYP = 0x03 (Domain name)
-            d_bytes = target_host.encode("utf-8")
+        # Request TCP CONNECT tunnel supporting IPv4 (0x01), IPv6 (0x04), and Domain (0x03)
+        clean_target = target_host.strip().strip("[]")
+        cmd_packet: Optional[bytes] = None
+        for atyp, af in ((0x01, socket.AF_INET), (0x04, socket.AF_INET6)):
+            try:
+                packed_ip = socket.inet_pton(af, clean_target)
+                cmd_packet = b"\x05\x01\x00" + bytes([atyp]) + packed_ip + struct.pack("!H", target_port)
+                break
+            except OSError:
+                continue
+        if cmd_packet is None:
+            d_bytes = clean_target.encode("utf-8")
+            if len(d_bytes) > 255:
+                raise ValueError("RFC 1928 limits SOCKS5 target hostname to 255 bytes.")
             cmd_packet = b"\x05\x01\x00\x03" + bytes([len(d_bytes)]) + d_bytes + struct.pack("!H", target_port)
 
         sock.sendall(cmd_packet)
-        tunnel_resp = sock.recv(4)
+        tunnel_resp = _recv_exact(sock, 4)
         if len(tunnel_resp) < 4 or tunnel_resp[1] != 0:
             rep_code = tunnel_resp[1] if len(tunnel_resp) >= 2 else "EOF"
             raise ConnectionError(f"SOCKS5 CONNECT failed with reply code {rep_code}")
 
+        atyp = tunnel_resp[3]
+        bound_raw = ""
+        bound_port: Optional[int] = None
+        if atyp == 0x01:
+            addr_port = _recv_exact(sock, 6)
+            if len(addr_port) == 6:
+                bound_raw = socket.inet_ntop(socket.AF_INET, addr_port[:4])
+                bound_port = struct.unpack("!H", addr_port[4:])[0]
+        elif atyp == 0x03:
+            dom_len = _recv_exact(sock, 1)
+            if dom_len:
+                rest = _recv_exact(sock, dom_len[0] + 2)
+                if len(rest) == dom_len[0] + 2:
+                    bound_raw = rest[:-2].decode("utf-8", errors="replace")
+                    bound_port = struct.unpack("!H", rest[-2:])[0]
+        elif atyp == 0x04:
+            addr_port = _recv_exact(sock, 18)
+            if len(addr_port) == 18:
+                bound_raw = socket.inet_ntop(socket.AF_INET6, addr_port[:16])
+                bound_port = struct.unpack("!H", addr_port[16:])[0]
+
+        result["egress_ip"] = redact_target_ip(bound_raw) if bound_raw else None
+        result["bound_port"] = bound_port
         result["tunnel_established"] = True
-        result["details"].append(f"Tunnel established to {target_host}:{target_port}")
+        safe_tgt = redact_target_ip(target_host)
+        result["details"].append(f"Tunnel established to {safe_tgt}:{target_port}")
 
     except Exception as exc:
-        result["error"] = str(exc)
-        result["details"].append(f"Probe failure: {exc}")
+        raw_err = str(exc)
+        if password:
+            raw_err = raw_err.replace(password, "[REDACTED-SECRET]")
+        safe_err = redact_public_ips_in_text(raw_err)
+        logger.debug("SOCKS5 probe error for %s:%s - %s", safe_proxy_host, proxy_port, safe_err)
+        result["error"] = safe_err
+        result["details"].append(f"Probe failure: {safe_err}")
     finally:
-        sock.close()
+        result["latency_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     return result
 

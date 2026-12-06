@@ -1,5 +1,9 @@
 # Network Protocol Auditor
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-network--protocol--auditor-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#network-protocol-auditor)
+
 A modular network protocol diagnostic and SLA monitoring toolkit engineered in Python. It provides automated tools for SMTP deliverability verification, DNSBL blocklist audits, DNS resolver latency benchmarking, HTTP lifecycle breakdown, SOCKS5 tunnel validation, socket health diagnostics, MTA banner fingerprinting, ICMP jitter profiling, adapter throughput metering, and offline PCAP packet inspection.
 
 ## Architecture
@@ -116,6 +120,8 @@ Execute the automated test suite via pytest:
 pytest tests/ -v
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed (`abdelrahmanabuzed-onepice`)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#network-protocol-auditor`)](https://abdelrahmanabuzed-onepice.github.io/#network-protocol-auditor) • [Network Intelligence Suite](https://github.com/abdelrahmanabuzed-onepice/network-intel-suite) • [NetSentinel Command](https://github.com/abdelrahmanabuzed-onepice/netsentinel-command).
+
+**بالعربية:** أدوات تدقيق بروتوكولات الشبكة والبريد الإلكتروني (SMTP/SPF/DMARC/MTA-STS/SOCKS5) وفحص الترويسات وزمن الاستجابة وحزم PCAP مع إخفاء العناوين العامة تلقائياً.

@@ -1,89 +1,179 @@
-"""SMTP greeting banner harvester and MTA fingerprinting tool.
+"""SMTP greeting banner harvester, MTA fingerprinting, and STARTTLS capability tool."""
 
-Connects to candidate SMTP endpoints, captures initial 220 service ready
-banners, and fingerprints MTA implementation signatures.
-"""
+from __future__ import annotations
 
+import argparse
+import logging
+import socket
+import ssl
 import sys
 import time
-import socket
-import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional
+
+from network_protocol_auditor.tools._privacy import (
+    redact_public_ips_in_text,
+    redact_target_ip,
+)
+
+logger = logging.getLogger(__name__)
+
+_MTA_SIGNATURES = (
+    ("postfix", "Postfix"),
+    ("exim", "Exim"),
+    ("sendmail", "Sendmail"),
+    ("powermta", "PowerMTA"),
+    ("pmta", "PowerMTA"),
+    ("microsoft", "Microsoft Exchange"),
+    ("exchange", "Microsoft Exchange"),
+    ("opensmtpd", "OpenSMTPD"),
+    ("haraka", "Haraka"),
+    ("zimbra", "Zimbra"),
+    ("dovecot", "Dovecot"),
+    ("mimecast", "Mimecast"),
+    ("proofpoint", "Proofpoint"),
+)
 
 
-def harvest_single_banner(target: str, port: int = 25, timeout: float = 3.0) -> Dict[str, Any]:
-    """Capture initial SMTP banner greeting for a target."""
+def classify_mta_banner(banner_data: str) -> str:
+    """Identify MTA vendor signature from a 220 SMTP banner."""
+    lower_banner = banner_data.lower()
+    for token, label in _MTA_SIGNATURES:
+        if token in lower_banner:
+            return label
+    return "Unknown"
+
+
+def harvest_single_banner(
+    target: str,
+    port: int = 25,
+    timeout: float = 3.0,
+    probe_starttls: bool = False,
+) -> Dict[str, Any]:
+    """Capture initial SMTP banner greeting and optionally probe EHLO/STARTTLS capabilities."""
+    if any(ch in (target or "") for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
+
     start_time = time.perf_counter()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-
+    clean_target = target.strip().strip("[]")
+    safe_target = redact_target_ip(target)
     banner_data = ""
     status_code = None
     mta_type = "Unknown"
+    supports_starttls = False
+    tls_version: Optional[str] = None
+    tls_cipher: Optional[str] = None
+    tls_verified: Optional[bool] = None
+    security_notes: List[str] = []
+    ehlo_capabilities: List[str] = []
+    sock: Optional[socket.socket] = None
 
     try:
-        sock.connect((target, port))
+        sock = socket.create_connection((clean_target, port), timeout=timeout)
+        sock.settimeout(timeout)
         raw_banner = sock.recv(1024)
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-        banner_data = raw_banner.decode("latin-1", errors="replace").strip()
+        banner_data = redact_public_ips_in_text(raw_banner.decode("latin-1", errors="replace").strip())
 
         if banner_data.startswith("220"):
             status_code = 220
-            lower_banner = banner_data.lower()
-            if "postfix" in lower_banner:
-                mta_type = "Postfix"
-            elif "exim" in lower_banner:
-                mta_type = "Exim"
-            elif "sendmail" in lower_banner:
-                mta_type = "Sendmail"
-            elif "microsoft" in lower_banner or "exchange" in lower_banner:
-                mta_type = "Microsoft Exchange"
-            elif "opensmtpd" in lower_banner:
-                mta_type = "OpenSMTPD"
-            elif "haraka" in lower_banner:
-                mta_type = "Haraka"
+            mta_type = classify_mta_banner(banner_data)
+            if probe_starttls:
+                sock.sendall(b"EHLO protocol-auditor.local\r\n")
+                ehlo_raw = sock.recv(2048).decode("latin-1", errors="replace")
+                ehlo_capabilities = [
+                    redact_public_ips_in_text(line[4:].strip())
+                    for line in ehlo_raw.splitlines()
+                    if len(line) > 4 and line[:3] == "250"
+                ]
+                caps_upper = " ".join(ehlo_capabilities).upper()
+                supports_starttls = "STARTTLS" in caps_upper
+                if "AUTH " in caps_upper and not supports_starttls:
+                    security_notes.append("Plaintext AUTH advertised over unencrypted SMTP without STARTTLS")
+                if supports_starttls:
+                    sock.sendall(b"STARTTLS\r\n")
+                    starttls_resp = sock.recv(512).decode("latin-1", errors="replace")
+                    if starttls_resp.startswith("220"):
+                        ctx = ssl.create_default_context()
+                        try:
+                            with ctx.wrap_socket(sock, server_hostname=clean_target) as tls_sock:
+                                tls_version = tls_sock.version()
+                                cipher_info = tls_sock.cipher()
+                                tls_cipher = cipher_info[0] if cipher_info else None
+                                tls_verified = True
+                                if tls_version in ("TLSv1", "TLSv1.0", "TLSv1.1", "SSLv3"):
+                                    security_notes.append(f"Deprecated STARTTLS protocol negotiated: {tls_version}")
+                                if tls_cipher and any(w in tls_cipher.upper() for w in ("RC4", "DES", "3DES", "MD5", "NULL", "EXP")):
+                                    security_notes.append(f"Weak STARTTLS cipher negotiated: {tls_cipher}")
+                        except ssl.SSLCertVerificationError as ver_exc:
+                            tls_verified = False
+                            security_notes.append(
+                                redact_public_ips_in_text(f"STARTTLS certificate verification failed: {ver_exc}")
+                            )
+                try:
+                    sock.sendall(b"QUIT\r\n")
+                except OSError:
+                    pass
         else:
             status_code = int(banner_data[:3]) if len(banner_data) >= 3 and banner_data[:3].isdigit() else -1
 
         return {
-            "target": target,
+            "target": safe_target,
             "port": port,
             "status_code": status_code,
             "banner": banner_data,
             "mta_type": mta_type,
+            "supports_starttls": supports_starttls,
+            "tls_version": tls_version,
+            "tls_cipher": tls_cipher,
+            "tls_verified": tls_verified,
+            "security_notes": security_notes,
+            "ehlo_capabilities": ehlo_capabilities,
             "response_time_ms": round(elapsed_ms, 2),
             "success": status_code == 220,
             "error": None,
         }
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        safe_err = redact_public_ips_in_text(str(exc))
+        logger.debug("SMTP banner probe failed for %s:%s - %s", safe_target, port, safe_err)
         return {
-            "target": target,
+            "target": safe_target,
             "port": port,
             "status_code": None,
             "banner": "",
             "mta_type": "None",
+            "supports_starttls": False,
+            "tls_version": None,
+            "tls_cipher": None,
+            "tls_verified": None,
+            "security_notes": security_notes,
+            "ehlo_capabilities": [],
             "response_time_ms": round(elapsed_ms, 2),
             "success": False,
-            "error": str(exc),
+            "error": safe_err,
         }
     finally:
-        sock.close()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def execute_smtp_banner_hunter(
     targets: List[str],
     port: int = 25,
     timeout: float = 3.0,
-    max_workers: int = 5
+    max_workers: int = 5,
+    probe_starttls: bool = False,
 ) -> Dict[str, Any]:
     """Harvest banners across multiple candidate targets concurrently."""
     results: List[Dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(targets)))) as executor:
         future_map = {
-            executor.submit(harvest_single_banner, tgt, port, timeout): tgt
+            executor.submit(harvest_single_banner, tgt, port, timeout, probe_starttls): tgt
             for tgt in targets
         }
         for future in as_completed(future_map):
@@ -102,12 +192,13 @@ def execute_smtp_banner_hunter(
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Harvest SMTP 220 greeting banners and fingerprint MTA software."
+        description="Harvest SMTP 220 greeting banners, fingerprint MTAs, and check STARTTLS."
     )
     parser.add_argument("--targets", "-t", nargs="+", default=["127.0.0.1"], help="List of IP addresses or hostnames.")
     parser.add_argument("--port", "-p", type=int, default=25, help="SMTP port to probe (e.g. 25, 587, 2525).")
     parser.add_argument("--timeout", type=float, default=3.0, help="Socket timeout in seconds.")
     parser.add_argument("--workers", "-w", type=int, default=5, help="Concurrent worker count.")
+    parser.add_argument("--tls", action="store_true", help="Send EHLO and verify STARTTLS support.")
     return parser
 
 
@@ -119,13 +210,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         targets=args.targets,
         port=args.port,
         timeout=args.timeout,
-        max_workers=args.workers
+        max_workers=args.workers,
+        probe_starttls=args.tls,
     )
     print(f"Total Targets Probed: {res['total_probed']} (Port {res['port']})")
     print(f"Valid Banners Captured: {res['successful_count']}")
     for r in res["results"]:
         if r["success"]:
-            print(f"  [+] {r['target']}: [{r['mta_type']}] {r['banner'][:60]} ({r['response_time_ms']}ms)")
+            tls_note = f" [STARTTLS:{r['tls_version'] or 'advertised'}]" if r["supports_starttls"] else ""
+            print(f"  [+] {r['target']}: [{r['mta_type']}{tls_note}] {r['banner'][:60]} ({r['response_time_ms']}ms)")
         else:
             print(f"  [-] {r['target']}: Unreachable ({r['error']})")
     return 0

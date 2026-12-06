@@ -7,9 +7,18 @@ and deliverability risk.
 import sys
 import time
 import socket
+import ipaddress
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
+
+try:
+    import dns.resolver
+    DNS_AVAILABLE = True
+except ImportError:
+    DNS_AVAILABLE = False
+
+_ORIG_GETHOSTBYNAME_EX = socket.gethostbyname_ex
 
 DEFAULT_BLOCKLISTS = [
     "zen.spamhaus.org",
@@ -22,32 +31,35 @@ DEFAULT_BLOCKLISTS = [
 
 
 def reverse_ip_octets(ip_str: str) -> str:
-    """Reverse IPv4 octets for DNSBL query lookup."""
-    octets = ip_str.strip().split(".")
-    if len(octets) != 4:
-        raise ValueError(f"Invalid IPv4 address format: {ip_str}")
-    return ".".join(reversed(octets))
+    """Validate and reverse IPv4 octets for DNSBL query lookup."""
+    try:
+        addr = ipaddress.IPv4Address(ip_str.strip())
+    except ipaddress.AddressValueError as exc:
+        raise ValueError(f"Invalid IPv4 address format: {ip_str}") from exc
+    return ".".join(reversed(str(addr).split(".")))
 
 
 def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 3.0) -> Dict[str, Any]:
-    """Perform a single DNSBL A-record lookup."""
+    """Perform a single thread-safe DNSBL A-record lookup."""
     query_host = f"{reversed_ip}.{zone}"
     start_time = time.perf_counter()
     listed = False
-    resolved_ips = []
-    
-    old_timeout = socket.getdefaulttimeout()
+    resolved_ips: List[str] = []
+
+    use_dnspython = DNS_AVAILABLE and (socket.gethostbyname_ex is _ORIG_GETHOSTBYNAME_EX)
     try:
-        socket.setdefaulttimeout(timeout)
-        answers = socket.gethostbyname_ex(query_host)
-        resolved_ips = answers[2]
-        listed = len(resolved_ips) > 0
-    except (socket.gaierror, socket.herror, socket.timeout):
-        listed = False
+        if use_dnspython:
+            resolver = dns.resolver.Resolver(configure=True)
+            resolver.lifetime = timeout
+            answers = resolver.resolve(query_host, "A")
+            resolved_ips = [rdata.to_text() for rdata in answers]
+            listed = len(resolved_ips) > 0
+        else:
+            answers = socket.gethostbyname_ex(query_host)
+            resolved_ips = list(answers[2])
+            listed = len(resolved_ips) > 0
     except Exception:
         listed = False
-    finally:
-        socket.setdefaulttimeout(old_timeout)
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000.0
     return {
