@@ -399,27 +399,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_http_latency_sla_monitor(
-        url=args.url,
-        sla_total_ms=args.sla_total_ms,
-        sla_ttfb_ms=args.sla_ttfb_ms,
-        timeout=args.timeout,
-    )
-    print(f"Target URL: {res['url']}")
-    print(f"Status Code: {res['status_code']}")
-    print(f"DNS Resolution: {res['dns_lookup_ms']} ms")
-    print(f"TCP Connect:    {res['tcp_connect_ms']} ms")
-    if res["scheme"] == "https":
-        print(f"TLS Handshake:  {res['tls_handshake_ms']} ms")
-        if res.get("tls_version"):
-            print(f"TLS Version:    {res['tls_version']} (Days left: {res.get('cert_days_remaining')})")
-    print(f"TTFB:           {res['ttfb_ms']} ms")
-    print(f"Transfer:       {res['transfer_ms']} ms")
-    print(f"Total Latency:  {res['total_latency_ms']} ms")
-    print(f"SLA Status:     {'MET' if res['sla_met'] else 'BREACHED'}")
-    if res["error"]:
-        print(f"Error: {res['error']}")
-    return 0
+    try:
+        res = execute_http_latency_sla_monitor(
+            url=args.url,
+            sla_total_ms=args.sla_total_ms,
+            sla_ttfb_ms=args.sla_ttfb_ms,
+            timeout=args.timeout,
+        )
+        print(f"Target URL: {res['url']}")
+        print(f"Status Code: {res['status_code']}")
+        print(f"DNS Resolution: {res['dns_lookup_ms']} ms")
+        print(f"TCP Connect:    {res['tcp_connect_ms']} ms")
+        if res["scheme"] == "https":
+            print(f"TLS Handshake:  {res['tls_handshake_ms']} ms")
+            if res.get("tls_version"):
+                print(f"TLS Version:    {res['tls_version']} (Days left: {res.get('cert_days_remaining')})")
+        print(f"TTFB:           {res['ttfb_ms']} ms")
+        print(f"Transfer:       {res['transfer_ms']} ms")
+        print(f"Total Latency:  {res['total_latency_ms']} ms")
+        print(f"SLA Status:     {'MET' if res['sla_met'] else 'BREACHED'}")
+        if res["error"]:
+            print(f"Error: {res['error']}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"HTTP latency monitor error: {sanitize_protocol_text(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":

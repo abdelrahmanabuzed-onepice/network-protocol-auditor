@@ -810,3 +810,100 @@ def test_http_sla_socks5_smtp_metadata_ssrf_guards_csp_unsafe_and_cli_secret_pri
         with pytest.raises(ValueError):
             harvest_single_banner(smtp_bad, port=smtp_port)
 
+
+def test_cycle_237_privacy_pcap_ipv6_tcp_prober_dnsbl_and_smtp_posture(tmp_path):
+    """Verify IPv4 dot-extension redaction, IPv6/redacted PCAP parsing, TCP IPv6/SSRF, DNSBL bounds, and SMTP ptr/sp."""
+    import threading
+    from network_protocol_auditor.tools.smtp_deliverability_checker import evaluate_email_auth_posture
+
+    # 1. Privacy regex fixes: filename/dot IPv4 redaction, 5-octet preservation, malformed URL port, private_key
+    raw = (
+        r"[--private-key priv_99] auth=AQ.Abcdef123456 sg=SG.Abcdef123456 cap=cap_203.0.113.5.pcap "
+        r"badport=https://user:pw@203.0.113.9:99999/x oid=1.2.3.4.5 "
+        r"PATH=C:\Users\abdelrahman\cap;C:\Users\<USER>\ok;/home/abdelrahman/cap;/home/<USER>/ok"
+    )
+    cleaned = sanitize_protocol_text(raw)
+    assert sanitize_protocol_text(cleaned) == cleaned
+    for leaked in ("priv_99", "AQ.Abcdef123456", "SG.Abcdef123456", "203.0.113.5", "203.0.113.9", "pw", "abdelrahman"):
+        assert leaked not in cleaned
+    assert r"[--private-key [REDACTED-SECRET]]" in cleaned
+    assert "[REDACTED-IP].pcap" in cleaned
+    assert "oid=1.2.3.4.5" in cleaned
+    assert r"C:\Users\[REDACTED-USER]\cap;C:\Users\<USER>\ok" in cleaned
+    assert "/home/[REDACTED-USER]/cap;/home/<USER>/ok" in cleaned
+
+    # 2. PCAP IPv6 TCP/UDP decoding + redact_ips=True masking public IPv4/IPv6 while keeping 127.0.0.1/::1
+    global_hdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    eth_v6 = b"\x00" * 6 + b"\x01" * 6 + struct.pack("!H", 0x86DD)
+    ipv6_hdr = (
+        b"\x60\x00\x00\x00"
+        + struct.pack("!HBB", 8, 17, 64)  # payload len=8, next_hdr=17 (UDP), hop=64
+        + socket.inet_pton(socket.AF_INET6, "::1")
+        + socket.inet_pton(socket.AF_INET6, "2001:db8::55")
+    )
+    udp_hdr = struct.pack("!HHHH", 55555, 5353, 8, 0)
+    pkt_v6 = eth_v6 + ipv6_hdr + udp_hdr
+    pcap_bytes = global_hdr + struct.pack("<IIII", 1700000002, 0, len(pkt_v6), len(pkt_v6)) + pkt_v6
+    pcap_file = tmp_path / "capture.pcap"
+    pcap_file.write_bytes(pcap_bytes)
+    parsed_v6 = execute_packet_pcap_analyzer(str(pcap_file), top_n=0, redact_ips=True)
+    assert parsed_v6["protocols"]["IPv6"] == 1
+    assert parsed_v6["protocols"]["UDPv6"] == 1
+    assert "::1" in parsed_v6["top_source_talkers"]
+    assert "[REDACTED-IP]" in parsed_v6["top_destinations"]
+    assert "2001:db8::55" not in str(parsed_v6)
+    assert 5353 in parsed_v6["top_destination_ports"]
+
+    # 3. TCP socket health prober: [::1]:port, bare IPv6, invalid port error handling, and metadata/CRLF blocking
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    tcp_port = srv.getsockname()[1]
+
+    def _accept_once():
+        try:
+            conn, _ = srv.accept()
+            conn.close()
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_accept_once, daemon=True)
+    t.start()
+    try:
+        tcp_res = execute_tcp_socket_health_prober(
+            connect_targets=[
+                f"127.0.0.1:{tcp_port}",
+                "169.254.169.254:80",
+                "metadata.google.internal:80",
+                "[::1]:badport",
+                "127.0.0.1:80\r\n",
+            ],
+            timeout=1.5,
+        )
+        statuses = [p["status"] for p in tcp_res["connect_probes"]]
+        assert statuses[0] == "CONNECTED"
+        assert statuses[1].startswith("BLOCKED")
+        assert statuses[2].startswith("BLOCKED")
+        assert statuses[3].startswith("INVALID_TARGET")
+        assert statuses[4].startswith("INVALID_TARGET")
+    finally:
+        srv.close()
+        t.join(timeout=1.0)
+
+    # 4. DNSBL worker clamping (max_workers=0) & CRLF rejection
+    with pytest.raises(ValueError):
+        execute_dnsbl_reputation_scanner(ip="127.0.0.1\r\n", blocklists=["dummy.invalid"], timeout=0.05)
+    dnsbl_ok = execute_dnsbl_reputation_scanner(ip="127.0.0.1", blocklists=["dummy.invalid"], timeout=0.05, max_workers=0)
+    assert dnsbl_ok["total_checked"] == 1
+
+    # 5. SMTP deliverability detects deprecated 'ptr' SPF mechanism & DMARC sp=none subdomain bypass
+    posture = evaluate_email_auth_posture(
+        spf_record="v=spf1 ptr mx -all",
+        dmarc_record="v=DMARC1; p=reject; sp=none; rua=mailto:sec@example.com",
+        mta_sts_record="v=STSv1; id=1",
+        has_mx=True,
+    )
+    assert any("ptr" in f.lower() for f in posture["findings"])
+    assert any("sp=none" in f.lower() for f in posture["findings"])
+
+

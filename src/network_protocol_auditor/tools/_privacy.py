@@ -17,7 +17,7 @@ _LOCAL_NETS = (
     ipaddress.ip_network("fe80::/10"),
 )
 
-_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 _IPV6_RE = re.compile(
     r"(?<![A-Za-z0-9:])"
     r"((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}|::ffff:\d{1,3}(?:\.\d{1,3}){3})"
@@ -34,14 +34,14 @@ _AUTH_HEADER_RE = re.compile(
     r"|\b(?:X-Goog-Api-Key|X-Api-Key|Api-Key)[\"']?\s*:\s*[\"']?"
     r"|\bBearer\s+"
     r"|\b(?:Basic|Token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
-    r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)([^\s,;'\"]+)"
+    r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)([^\s,;'\"\]]+)"
 )
 _CLI_SECRET_RE = re.compile(
-    r"(--?(?:x[-_]api[-_]key|x[-_]goog[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pass|secret)\s*[=\s]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;]+)",
+    r"(--?(?:x[-_]api[-_]key|x[-_]goog[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|token|password|passwd|pass|secret)\s*[=\s]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;\]]+)",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|secret[_-]?key|client[_-]?secret|x-api-key|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;\]}]+)"
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|secret[_-]?key|private[_-]?key|client[_-]?secret|x-api-key|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;\]}]+)"
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
@@ -50,21 +50,21 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
+    r"|SG\.[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]{12,})?"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
     r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
-    r"|AQ\.[A-Za-z0-9_-]{16,}"
+    r"|AQ\.[A-Za-z0-9_-]{12,}"
     r")"
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$|;))([^/\r\n\s\"';]+)"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:\s+User)?(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$|;)|Default(?:\s+User)?(?:[\\/]|$|;)|All Users(?:[\\/]|$|;)|<USER>(?:[\\/]|$|;)|\[REDACTED-USER\](?:[\\/]|$|;))([^\\/:*?\"<>|\r\n;]+)",
     re.IGNORECASE,
 )
 
@@ -144,7 +144,10 @@ def _sanitize_url_match(match: re.Match[str]) -> str:
     netloc = ""
     if safe_host:
         prefix = "[REDACTED-SECRET]@" if (parts.username or parts.password) else ""
-        port_str = f":{parts.port}" if parts.port is not None else ""
+        try:
+            port_str = f":{parts.port}" if parts.port is not None else ""
+        except ValueError:
+            port_str = ""
         netloc = f"{prefix}{safe_host}{port_str}"
     elif parts.netloc:
         netloc = _URL_USERINFO_RE.sub("[REDACTED-SECRET]@", parts.netloc)

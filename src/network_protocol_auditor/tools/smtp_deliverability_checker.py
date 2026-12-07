@@ -215,6 +215,8 @@ def evaluate_email_auth_posture(
             findings.append(
                 f"CRITICAL: SPF exceeds RFC 7208 10-DNS-lookup limit ({spf_lookups}/10); receivers may return PermError."
             )
+        if re.search(r"(?:^|\s)[+?~-]?ptr(?::[^\s]+)?(?:\s|$)", spf_record, re.IGNORECASE):
+            findings.append("SPF uses deprecated 'ptr' mechanism (RFC 7208 §5.5); replace with explicit ip4/ip6/include.")
     else:
         findings.append("Missing SPF record (v=spf1).")
 
@@ -229,6 +231,9 @@ def evaluate_email_auth_posture(
         elif pol_val == "none":
             score += 5
             findings.append("DMARC policy is monitoring-only (p=none); tighten to quarantine/reject.")
+        m_sp = re.search(r"(?:^|;)\s*sp\s*=\s*(reject|quarantine|none)", dmarc_record, re.IGNORECASE)
+        if m_sp and m_sp.group(1).lower() == "none" and pol_val in ("quarantine", "reject"):
+            findings.append("DMARC subdomain policy uses sp=none, leaving subdomains unprotected against spoofing.")
         m_pct = re.search(r"\bpct\s*=\s*(\d+)", dmarc_record, re.IGNORECASE)
         if m_pct and int(m_pct.group(1)) < 100:
             findings.append(f"DMARC percentage tag pct={m_pct.group(1)} enforces policy on less than 100% of mail.")
@@ -309,8 +314,10 @@ def execute_smtp_deliverability_checker(
 
     dkim_record: Optional[str] = None
     if dkim_selector:
-        dkim_txt = check_dns_txt(f"{dkim_selector.strip()}._domainkey.{clean_domain}", timeout=timeout)
-        dkim_record = next((r for r in dkim_txt if "p=" in r.lower()), None)
+        clean_selector = dkim_selector.strip().strip(".")
+        if clean_selector:
+            dkim_txt = check_dns_txt(f"{clean_selector}._domainkey.{clean_domain}", timeout=timeout)
+            dkim_record = next((r for r in dkim_txt if "p=" in r.lower()), None)
 
     result: Dict[str, Any] = {
         "domain": clean_domain,
@@ -392,21 +399,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_smtp_deliverability_checker(
-        domain=args.domain,
-        recipient=args.recipient,
-        skip_connect=args.skip_connect,
-        timeout=args.timeout,
-        dkim_selector=args.dkim_selector,
-    )
-    print(f"Domain: {res['domain']} | Score: {res['deliverability_score']}/100 [{res['grade']}]")
-    print(f"MX Count: {len(res['mx_records'])} | SPF: {res['spf_policy']} | DMARC: {res['dmarc_policy']}")
-    print(f"MTA-STS: {res['has_mta_sts']} | BIMI: {res.get('has_bimi')} | SMTP Reachable: {res['smtp_reachable']} | STARTTLS: {res['supports_starttls']}")
-    if res["recipient_valid"] is not None:
-        print(f"Recipient Valid: {res['recipient_valid']}")
-    for finding in res.get("findings", []):
-        print(f"  [!] {finding}")
-    return 0
+    try:
+        res = execute_smtp_deliverability_checker(
+            domain=args.domain,
+            recipient=args.recipient,
+            skip_connect=args.skip_connect,
+            timeout=args.timeout,
+            dkim_selector=args.dkim_selector,
+        )
+        print(f"Domain: {res['domain']} | Score: {res['deliverability_score']}/100 [{res['grade']}]")
+        print(f"MX Count: {len(res['mx_records'])} | SPF: {res['spf_policy']} | DMARC: {res['dmarc_policy']}")
+        print(f"MTA-STS: {res['has_mta_sts']} | BIMI: {res.get('has_bimi')} | SMTP Reachable: {res['smtp_reachable']} | STARTTLS: {res['supports_starttls']}")
+        if res["recipient_valid"] is not None:
+            print(f"Recipient Valid: {res['recipient_valid']}")
+        for finding in res.get("findings", []):
+            print(f"  [!] {finding}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"SMTP deliverability error: {sanitize_protocol_text(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":
