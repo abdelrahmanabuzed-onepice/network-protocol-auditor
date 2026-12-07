@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import socket
 import ssl
@@ -10,6 +11,40 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
+
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
+_EC2_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+_MAIL_PROXY_VENDORS = (
+    ("avast web/mail shield", "Avast Web/Mail Shield"),
+    ("avg web/mail shield", "AVG Web/Mail Shield"),
+    ("kaspersky", "Kaspersky Anti-Virus Mail Proxy"),
+    ("bitdefender", "Bitdefender TLS Shield"),
+    ("eset", "ESET Mail Security"),
+)
+
+
+def _validate_smtp_target_and_port(target: str, port: int) -> None:
+    """Reject CR/LF/NUL injection, out-of-range TCP ports, and cloud metadata SSRF targets."""
+    raw = target or ""
+    low_raw = raw.lower()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
+    if isinstance(port, bool) or not (1 <= int(port) <= 65535):
+        raise ValueError(f"SMTP port out of range 1..65535: {port!r}")
+    clean = raw.strip().strip("[]").rstrip(".").lower()
+    if not clean:
+        raise ValueError("Target host cannot be empty.")
+    if clean in _BLOCKED_METADATA_HOSTS or clean.endswith((".internal", ".onion")):
+        raise ValueError(f"Refusing cloud metadata or restricted target: {clean}")
+    try:
+        addr = ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS:
+        raise ValueError(f"Refusing link-local metadata or unspecified IP target: {redact_target_ip(clean)}")
 
 from network_protocol_auditor.tools._privacy import (
     redact_public_ips_in_text,
@@ -51,8 +86,7 @@ def harvest_single_banner(
     probe_starttls: bool = False,
 ) -> Dict[str, Any]:
     """Capture initial SMTP banner greeting and optionally probe EHLO/STARTTLS capabilities."""
-    if any(ch in (target or "") for ch in ("\r", "\n", "\x00")):
-        raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
+    _validate_smtp_target_and_port(target, port)
 
     start_time = time.perf_counter()
     clean_target = target.strip().strip("[]")
@@ -101,6 +135,16 @@ def harvest_single_banner(
                                 cipher_info = tls_sock.cipher()
                                 tls_cipher = cipher_info[0] if cipher_info else None
                                 tls_verified = True
+                                cert = tls_sock.getpeercert() or {}
+                                issuer_text = " ".join(
+                                    str(v)
+                                    for rdn in cert.get("issuer", ())
+                                    for _k, v in rdn
+                                ).lower()
+                                for needle, vendor in _MAIL_PROXY_VENDORS:
+                                    if needle in issuer_text:
+                                        security_notes.append(f"STARTTLS intercepted by local AV/Mail proxy: {vendor}")
+                                        break
                                 if tls_version in ("TLSv1", "TLSv1.0", "TLSv1.1", "SSLv3"):
                                     security_notes.append(f"Deprecated STARTTLS protocol negotiated: {tls_version}")
                                 if tls_cipher and any(w in tls_cipher.upper() for w in ("RC4", "DES", "3DES", "MD5", "NULL", "EXP")):
@@ -171,7 +215,8 @@ def execute_smtp_banner_hunter(
     """Harvest banners across multiple candidate targets concurrently."""
     results: List[Dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(targets)))) as executor:
+    workers = min(max(1, int(max_workers)), max(1, len(targets)), 32)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(harvest_single_banner, tgt, port, timeout, probe_starttls): tgt
             for tgt in targets

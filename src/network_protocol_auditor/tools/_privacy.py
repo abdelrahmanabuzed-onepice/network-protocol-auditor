@@ -37,17 +37,17 @@ _AUTH_HEADER_RE = re.compile(
     r")(?!\[REDACTED\b|(?:Bearer|Basic|Token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _CLI_SECRET_RE = re.compile(
-    r"(--?(?:api[-_]?key|apikey|token|password|passwd|pass|secret)\s*[=\s]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;]+)",
+    r"(--?(?:x[-_]api[-_]key|x[-_]goog[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pass|secret)\s*[=\s]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;]+)",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;\]}]+)"
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|secret|secret[_-]?key|client[_-]?secret|x-api-key|api[_-]?key|apikey|auth[_-]?token|access[_-]?token|refresh[_-]?token|x-goog-api-key|token)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s'\",;\]}]+)"
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_-]{12,}"
-    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"

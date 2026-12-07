@@ -7,6 +7,7 @@ and validates TCP tunnel egress connectivity.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import socket
 import struct
@@ -20,6 +21,31 @@ from network_protocol_auditor.tools._privacy import (
 )
 
 logger = logging.getLogger(__name__)
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
+_EC2_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+
+
+def _is_blocked_tunnel_host(host: str) -> Optional[str]:
+    """Reject CR/LF/NUL, encoded control bytes, cloud IMDS hosts, and unspecified wildcard IPs."""
+    raw = host or ""
+    low_raw = raw.lower()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        return "Host contains forbidden control characters (CRLF/NUL)."
+    clean = raw.strip().strip("[]").rstrip(".").lower()
+    if not clean:
+        return "Host cannot be empty."
+    if clean in _BLOCKED_METADATA_HOSTS or clean.endswith((".internal", ".onion")):
+        return f"Blocked cloud metadata or restricted host: {clean}"
+    try:
+        addr = ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS:
+        return f"Blocked link-local metadata or unspecified IP target: {redact_target_ip(clean)}"
+    return None
 
 
 def _recv_exact(sock: socket.socket, count: int) -> bytes:
@@ -46,9 +72,11 @@ def execute_socks5_proxy_rotator_probe(
 ) -> Dict[str, Any]:
     """Probe SOCKS5 proxy handshake, authentication, bound egress address, and IPv4/IPv6 tunnel."""
     for field_val in (proxy_host or "", target_host or ""):
-        if any(ch in field_val for ch in ("\r", "\n", "\x00")):
+        guard_err = _is_blocked_tunnel_host(field_val)
+        if guard_err:
+            is_ctl = "control characters" in guard_err
             return {
-                "proxy_host": "[INVALID]",
+                "proxy_host": "[INVALID]" if is_ctl else redact_target_ip(proxy_host),
                 "proxy_port": proxy_port,
                 "handshake_success": False,
                 "auth_method_negotiated": None,
@@ -58,7 +86,7 @@ def execute_socks5_proxy_rotator_probe(
                 "bound_port": None,
                 "latency_ms": 0.0,
                 "details": [],
-                "error": "Host contains forbidden control characters (CRLF/NUL).",
+                "error": guard_err,
             }
 
     safe_proxy_host = redact_target_ip(proxy_host)
@@ -181,6 +209,8 @@ def execute_socks5_proxy_rotator_probe(
         raw_err = str(exc)
         if password:
             raw_err = raw_err.replace(password, "[REDACTED-SECRET]")
+        if username:
+            raw_err = raw_err.replace(username, "[REDACTED-USER]")
         safe_err = redact_public_ips_in_text(raw_err)
         logger.debug("SOCKS5 probe error for %s:%s - %s", safe_proxy_host, proxy_port, safe_err)
         result["error"] = safe_err

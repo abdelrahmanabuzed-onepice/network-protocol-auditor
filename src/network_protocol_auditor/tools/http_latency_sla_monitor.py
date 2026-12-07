@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import ipaddress
 import logging
 import socket
 import ssl
@@ -16,6 +17,28 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_IMDS_V4_NET = ipaddress.ip_network("169.254.0.0/16")
+_IMDS_EC2_V6 = ipaddress.ip_address("fd00:ec2::254")
+_ALIBABA_IMDS_IP = ipaddress.ip_address("100.100.100.200")
+
+
+def _is_blocked_metadata_or_unspecified_ip(ip_str: str) -> bool:
+    """Return True for link-local IMDS, EC2/Alibaba metadata, or unspecified wildcard IPs."""
+    clean = (ip_str or "").strip().strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if addr.is_unspecified or addr.is_link_local:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in _IMDS_V4_NET or addr == _ALIBABA_IMDS_IP
+    return addr == _IMDS_EC2_V6
 
 from network_protocol_auditor.tools._privacy import (
     redact_target_ip,
@@ -76,13 +99,17 @@ def _extract_header_posture(response_text: str) -> Dict[str, Any]:
             continue
         k, v = line.split(":", 1)
         headers[k.strip().lower()] = sanitize_protocol_text(v.strip())
+    csp_raw = (headers.get("content-security-policy") or "").lower()
+    ref_raw = (headers.get("referrer-policy") or "").strip().lower()
     return {
         "server": headers.get("server"),
         "hsts_present": "strict-transport-security" in headers,
         "csp_present": "content-security-policy" in headers,
+        "csp_unsafe": ("'unsafe-inline'" in csp_raw or "'unsafe-eval'" in csp_raw) if csp_raw else False,
         "x_content_type_options": headers.get("x-content-type-options"),
         "x_frame_options": headers.get("x-frame-options"),
         "referrer_policy": headers.get("referrer-policy"),
+        "referrer_unsafe": ref_raw == "unsafe-url",
         "cors_allow_origin": headers.get("access-control-allow-origin"),
         "cors_allow_credentials": (headers.get("access-control-allow-credentials") or "").lower() == "true",
     }
@@ -132,6 +159,12 @@ def evaluate_http_tls_posture(
     if cors_wildcard_credentials:
         score -= 25
         findings.append("Unsafe CORS policy: Access-Control-Allow-Origin: * with Allow-Credentials: true.")
+    if header_posture.get("csp_unsafe"):
+        score -= 10
+        findings.append("Weak CSP policy: permits 'unsafe-inline' or 'unsafe-eval'.")
+    if header_posture.get("referrer_unsafe"):
+        score -= 5
+        findings.append("Weak Referrer-Policy: 'unsafe-url' leaks full URLs cross-origin.")
 
     score = max(0, score)
     if score >= 95:
@@ -184,8 +217,14 @@ def execute_http_latency_sla_monitor(
     if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
         raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
 
-    if not url.startswith(("http://", "https://")):
-        url = f"https://{url}"
+    raw_stripped = url.strip()
+    if "://" in raw_stripped:
+        raw_scheme = raw_stripped.split("://", 1)[0].strip().lower()
+        if raw_scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported URL scheme {raw_scheme!r}; only http/https allowed.")
+        url = raw_stripped
+    else:
+        url = f"https://{raw_stripped}"
 
     clean_url = _strip_url_userinfo(url)
     parsed = urlparse(clean_url)
@@ -198,6 +237,11 @@ def execute_http_latency_sla_monitor(
 
     if any(ch in hostname or ch in path or ch in clean_url for ch in ("\r", "\n", "\x00")):
         raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme {scheme!r}; only http/https allowed.")
+    clean_host_check = hostname.strip().strip("[]").rstrip(".").lower()
+    if clean_host_check in _BLOCKED_METADATA_HOSTS or clean_host_check.endswith((".internal", ".onion")) or _is_blocked_metadata_or_unspecified_ip(clean_host_check):
+        raise ValueError(f"Refusing cloud metadata, restricted, or unspecified HTTP target: {redact_target_ip(clean_host_check)}")
 
     safe_host = redact_target_ip(hostname)
     safe_url = sanitize_protocol_text(clean_url)
@@ -238,6 +282,8 @@ def execute_http_latency_sla_monitor(
         t_dns_start = time.perf_counter()
         addr_info = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
         family, socktype, proto, _canonname, sockaddr = addr_info[0]
+        if _is_blocked_metadata_or_unspecified_ip(str(sockaddr[0])):
+            raise ValueError(f"Resolved IP {redact_target_ip(str(sockaddr[0]))} is blocked by cloud metadata/unspecified guard.")
         metrics["dns_lookup_ms"] = round((time.perf_counter() - t_dns_start) * 1000.0, 2)
 
         # Phase 2: TCP Connect

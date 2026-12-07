@@ -753,5 +753,60 @@ def test_privacy_prose_json_linux_home_unspecified_and_http_tls_posture():
         t.join(timeout=1.0)
 
 
+def test_http_sla_socks5_smtp_metadata_ssrf_guards_csp_unsafe_and_cli_secret_privacy():
+    """Verify cloud metadata SSRF blocking across HTTP SLA/SOCKS5/SMTP, CSP unsafe grading, and privacy."""
+    from network_protocol_auditor.tools.http_latency_sla_monitor import evaluate_http_tls_posture
 
+    # Privacy CLI flags + secret_key + short sk- tokens
+    scrubbed = sanitize_protocol_text("--secret-key k_9988 --refresh-token r_4455 sk-proj-short123456 203.0.113.11")
+    assert scrubbed == sanitize_protocol_text(scrubbed)
+    for leaked in ("k_9988", "r_4455", "sk-proj-short123456", "203.0.113.11"):
+        assert leaked not in scrubbed
+    assert "[REDACTED-IP]" in scrubbed
+
+    # HTTP SLA monitor blocks cloud metadata, unspecified IPs, and non-HTTP schemes pre-socket
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/latest/",
+        "http://0.0.0.0:8080/health",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            execute_http_latency_sla_monitor(bad_url)
+
+    # HTTP/TLS posture flags unsafe CSP + unsafe-url Referrer-Policy
+    weak_csp = evaluate_http_tls_posture(
+        scheme="https",
+        header_posture={
+            "hsts_present": True,
+            "csp_present": True,
+            "csp_unsafe": True,
+            "referrer_unsafe": True,
+            "x_content_type_options": "nosniff",
+            "x_frame_options": "DENY",
+        },
+        tls_version="TLSv1.3",
+        cert_days_remaining=60,
+    )
+    assert weak_csp["score"] == 85
+    assert any("unsafe-inline" in f for f in weak_csp["findings"])
+    assert any("Referrer-Policy" in f for f in weak_csp["findings"])
+
+    # SOCKS5 probe blocks metadata/encoded CRLF targets without leaking password or username in error
+    for blocked_tgt in ("169.254.169.254", "metadata.goog", "host%0d%0a.example", "0.0.0.0"):
+        s_res = execute_socks5_proxy_rotator_probe(
+            proxy_host="127.0.0.1",
+            proxy_port=1080,
+            username="privuser",
+            password="privpass",
+            target_host=blocked_tgt,
+        )
+        assert s_res["tunnel_established"] is False
+        assert s_res["error"]
+
+    # SMTP banner hunter blocks metadata/invalid ports/%0d%0a before connecting
+    for smtp_bad, smtp_port in (("169.254.169.254", 25), ("metadata.google.internal", 25), ("mx.example%0d%0a", 25), ("127.0.0.1", 70000)):
+        with pytest.raises(ValueError):
+            harvest_single_banner(smtp_bad, port=smtp_port)
 
