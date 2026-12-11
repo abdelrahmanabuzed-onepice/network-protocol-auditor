@@ -14,44 +14,28 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
     redact_target_ip,
     sanitize_protocol_text,
 )
-
-_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
-_ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
-_EC2_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+from network_protocol_auditor.tools._ssrf import (
+    validate_positive_timeout,
+    validate_ssrf_host,
+)
 
 
 def _validate_target_host(host: str) -> Optional[str]:
-    """Reject CR/LF/NUL injection, cloud metadata endpoints, and .onion destinations."""
-    raw = host or ""
-    low_raw = raw.lower()
-    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
-        return "Target host contains forbidden control characters (CRLF/NUL)."
-    clean = raw.strip().strip("[]").rstrip(".").lower()
-    if not clean:
-        return "Target host cannot be empty."
-    if clean in _BLOCKED_METADATA_HOSTS or clean.endswith((".internal", ".onion")):
-        return f"Blocked cloud metadata or restricted host: {clean}"
-    try:
-        addr = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS:
-        return f"Blocked cloud metadata IP target: {redact_target_ip(clean)}"
-    return None
+    """Reject CR/LF/NUL injection, cloud metadata endpoints, and restricted destinations."""
+    return validate_ssrf_host(host)
 
 
 def _parse_connect_target(target: str) -> Tuple[str, int]:
     """Parse 'host', 'host:port', '[ipv6]:port', or bare IPv6 into (host, port)."""
-    unstripped = target or ""
-    low_unstripped = unstripped.lower()
-    if any(ch in unstripped for ch in ("\r", "\n", "\x00")) or "%0d" in low_unstripped or "%0a" in low_unstripped or "%00" in low_unstripped:
+    if not isinstance(target, str):
+        raise ValueError("Connect target must be a non-empty string.")
+    if has_control_chars(target):
         raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
-    raw = unstripped.strip()
+    raw = target.strip()
     if not raw:
         raise ValueError("Empty connect target.")
 
@@ -92,7 +76,15 @@ def _parse_connect_target(target: str) -> Tuple[str, int]:
 
 def probe_bind_port(host: str, port: int) -> Dict[str, Any]:
     """Test if a local IPv4 or IPv6 TCP port can be bound without collision."""
-    clean_host = (host or "").strip().strip("[]")
+    if not isinstance(host, str) or has_control_chars(host):
+        return {
+            "host": "[INVALID]",
+            "port": port,
+            "bindable": False,
+            "error_code": -1,
+            "status": "INVALID_HOST",
+        }
+    clean_host = host.strip().strip("[]")
     safe_host = redact_target_ip(clean_host)
     if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
         return {
@@ -181,6 +173,7 @@ def execute_tcp_socket_health_prober(
     timeout: float = 2.0,
 ) -> Dict[str, Any]:
     """Run socket health probes across bind and connect vectors."""
+    timeout = validate_positive_timeout(timeout)
     result: Dict[str, Any] = {
         "bind_probes": [],
         "connect_probes": [],

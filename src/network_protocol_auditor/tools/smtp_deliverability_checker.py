@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import ipaddress
 import logging
 import re
 import smtplib
@@ -17,8 +18,14 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
+    is_local_ip,
     redact_public_ips_in_text,
     sanitize_protocol_text,
+)
+from network_protocol_auditor.tools._ssrf import (
+    validate_positive_timeout,
+    validate_ssrf_host,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,9 +91,10 @@ def resolve_mx_records(domain: str, timeout: float = 5.0) -> List[Dict[str, Any]
 
 
 def _assert_no_ctl(value: Optional[str], field_name: str) -> None:
-    """Reject CR/LF/NUL characters to prevent SMTP or DNS label injection."""
-    if value and any(ch in value for ch in ("\r", "\n", "\x00")):
-        raise ValueError(f"{field_name} must not contain control characters.")
+    """Reject non-strings, ASCII control chars, and %0d/%0a/%09/%00 sequences."""
+    if value is not None:
+        if not isinstance(value, str) or has_control_chars(value):
+            raise ValueError(f"{field_name} must not contain control characters.")
 
 
 def evaluate_dkim_record(dkim_record: Optional[str]) -> Dict[str, Any]:
@@ -172,6 +180,52 @@ def count_spf_lookups(spf_record: Optional[str]) -> int:
     return count
 
 
+def _inspect_spf_cidrs(spf_record: str) -> Dict[str, Any]:
+    """Audit positive ip4:/ip6: mechanisms in an SPF record for wildcard, broad, non-routable, or invalid CIDRs."""
+    wildcard: List[str] = []
+    broad: List[str] = []
+    private_nonroutable: List[str] = []
+    malformed: List[str] = []
+    tokens = spf_record.strip().split()
+    for tok in tokens[1:] if tokens and tokens[0].lower() == "v=spf1" else tokens:
+        if tok[0] in ("-", "~", "?"):
+            continue
+        cleaned = tok[1:] if tok.startswith("+") else tok
+        low = cleaned.lower()
+        if low.startswith("ip4:"):
+            raw_cidr = cleaned[4:]
+            try:
+                net = ipaddress.IPv4Network(raw_cidr, strict=False)
+            except ValueError:
+                malformed.append(redact_public_ips_in_text(cleaned))
+                continue
+            if net.prefixlen == 0:
+                wildcard.append(str(net))
+            elif is_local_ip(str(net.network_address)):
+                private_nonroutable.append(str(net))
+            elif net.prefixlen <= 15:
+                broad.append(redact_public_ips_in_text(str(net)))
+        elif low.startswith("ip6:"):
+            raw_cidr = cleaned[4:]
+            try:
+                net6 = ipaddress.IPv6Network(raw_cidr, strict=False)
+            except ValueError:
+                malformed.append(redact_public_ips_in_text(cleaned))
+                continue
+            if net6.prefixlen == 0:
+                wildcard.append(str(net6))
+            elif is_local_ip(str(net6.network_address)):
+                private_nonroutable.append(str(net6))
+            elif net6.prefixlen <= 31:
+                broad.append(redact_public_ips_in_text(str(net6)))
+    return {
+        "wildcard": wildcard,
+        "broad": broad,
+        "private_nonroutable": private_nonroutable,
+        "malformed": malformed,
+    }
+
+
 def evaluate_email_auth_posture(
     spf_record: Optional[str],
     dmarc_record: Optional[str],
@@ -193,10 +247,16 @@ def evaluate_email_auth_posture(
 
     spf_policy = "missing"
     spf_lookups = count_spf_lookups(spf_record)
+    spf_cidr_findings: Dict[str, List[str]] = {
+        "wildcard": [],
+        "broad": [],
+        "private_nonroutable": [],
+        "malformed": [],
+    }
     if spf_record:
         score += 20
-        m_spf = re.search(r"(?:^|\s)([+?~-])all(?:\s|$)", spf_record, re.IGNORECASE)
-        qual = m_spf.group(1) if m_spf else ""
+        m_spf = re.search(r"(?:^|\s)([+?~-])?all(?:\s|$)", spf_record, re.IGNORECASE)
+        qual = (m_spf.group(1) or "+") if m_spf else ""
         if qual == "-":
             spf_policy = "strict (-all)"
             score += 10
@@ -217,6 +277,27 @@ def evaluate_email_auth_posture(
             )
         if re.search(r"(?:^|\s)[+?~-]?ptr(?::[^\s]+)?(?:\s|$)", spf_record, re.IGNORECASE):
             findings.append("SPF uses deprecated 'ptr' mechanism (RFC 7208 §5.5); replace with explicit ip4/ip6/include.")
+        spf_cidr_findings = _inspect_spf_cidrs(spf_record)
+        if spf_cidr_findings["wildcard"]:
+            score -= 15
+            findings.append(
+                f"CRITICAL: SPF authorizes wildcard /0 CIDR ({', '.join(spf_cidr_findings['wildcard'])}); equivalent to '+all'."
+            )
+        if spf_cidr_findings["broad"]:
+            score -= 10
+            findings.append(
+                f"SPF authorizes overly broad public CIDR blocks ({', '.join(spf_cidr_findings['broad'])})."
+            )
+        if spf_cidr_findings["private_nonroutable"]:
+            score -= 5
+            findings.append(
+                f"SPF includes non-routable/local IP range(s) ({', '.join(spf_cidr_findings['private_nonroutable'])})."
+            )
+        if spf_cidr_findings["malformed"]:
+            score -= 5
+            findings.append(
+                f"SPF contains malformed ip4/ip6 CIDR mechanism(s): {', '.join(spf_cidr_findings['malformed'])}."
+            )
     else:
         findings.append("Missing SPF record (v=spf1).")
 
@@ -225,18 +306,44 @@ def evaluate_email_auth_posture(
         score += 20
         m_pol = re.search(r"\bp\s*=\s*(reject|quarantine|none)", dmarc_record, re.IGNORECASE)
         pol_val = m_pol.group(1).lower() if m_pol else "unknown"
-        dmarc_policy = pol_val
+        m_pct = re.search(r"(?:^|;)\s*pct\s*=\s*([^;\s]+)", dmarc_record, re.IGNORECASE)
+        pct_val = 100
+        pct_invalid_raw: Optional[str] = None
+        if m_pct:
+            raw_pct_str = m_pct.group(1)
+            try:
+                raw_pct_int = int(raw_pct_str)
+                if raw_pct_int < 0 or raw_pct_int > 100:
+                    pct_invalid_raw = raw_pct_str
+                pct_val = max(0, min(100, raw_pct_int))
+            except ValueError:
+                pct_invalid_raw = raw_pct_str
+                pct_val = 100
         if pol_val in ("quarantine", "reject"):
-            score += 15
+            if pct_val == 0:
+                dmarc_policy = f"{pol_val} (inactive pct=0)"
+                score += 5
+                findings.append(f"CRITICAL: DMARC pct=0 enforces policy on 0% of mail despite p={pol_val}; increase pct=100.")
+            else:
+                dmarc_policy = pol_val
+                score += 15
         elif pol_val == "none":
+            dmarc_policy = pol_val
             score += 5
             findings.append("DMARC policy is monitoring-only (p=none); tighten to quarantine/reject.")
+        else:
+            dmarc_policy = pol_val
+        if pct_invalid_raw is not None:
+            score = max(0, score - 5)
+            findings.append(
+                f"Invalid DMARC percentage tag pct={redact_public_ips_in_text(pct_invalid_raw)} (expected integer 0-100)."
+            )
         m_sp = re.search(r"(?:^|;)\s*sp\s*=\s*(reject|quarantine|none)", dmarc_record, re.IGNORECASE)
         if m_sp and m_sp.group(1).lower() == "none" and pol_val in ("quarantine", "reject"):
+            score = max(0, score - 5)
             findings.append("DMARC subdomain policy uses sp=none, leaving subdomains unprotected against spoofing.")
-        m_pct = re.search(r"\bpct\s*=\s*(\d+)", dmarc_record, re.IGNORECASE)
-        if m_pct and int(m_pct.group(1)) < 100:
-            findings.append(f"DMARC percentage tag pct={m_pct.group(1)} enforces policy on less than 100% of mail.")
+        if 0 < pct_val < 100:
+            findings.append(f"DMARC percentage tag pct={pct_val} enforces policy on less than 100% of mail.")
         if not re.search(r"\brua\s*=", dmarc_record, re.IGNORECASE):
             findings.append("DMARC record lacks aggregate reporting URI (rua=).")
     else:
@@ -258,7 +365,9 @@ def evaluate_email_auth_posture(
     if supports_starttls is False:
         findings.append("Primary MX did not advertise STARTTLS after EHLO.")
 
-    score = min(100, score)
+    if "inactive pct=0" in dmarc_policy:
+        score = min(score, 74)
+    score = max(0, min(100, score))
     if score >= 85:
         grade = "A"
     elif score >= 70:
@@ -275,6 +384,7 @@ def evaluate_email_auth_posture(
         "grade": grade,
         "spf_policy": spf_policy,
         "spf_lookup_count": spf_lookups,
+        "spf_cidr_findings": spf_cidr_findings,
         "dmarc_policy": dmarc_policy,
         "has_mta_sts": mta_sts_record is not None,
         "has_bimi": has_bimi,
@@ -294,6 +404,7 @@ def execute_smtp_deliverability_checker(
     _assert_no_ctl(domain, "Target domain")
     _assert_no_ctl(recipient, "Recipient address")
     _assert_no_ctl(dkim_selector, "DKIM selector")
+    timeout = validate_positive_timeout(timeout)
 
     clean_domain = domain.strip().lower()
     if not clean_domain:
@@ -339,34 +450,40 @@ def execute_smtp_deliverability_checker(
         result["details"].append("SMTP connect phase skipped or no MX discovered.")
     else:
         primary_mx = mx_list[0]["exchange"]
-        server: Optional[smtplib.SMTP] = None
-        try:
-            server = smtplib.SMTP(timeout=timeout)
-            code, _msg = server.connect(primary_mx, 25)
-            result["smtp_reachable"] = (200 <= code < 300)
-            result["details"].append(f"Connected to {sanitize_protocol_text(primary_mx)}: code {code}")
+        mx_err = validate_ssrf_host(primary_mx)
+        if mx_err:
+            result["details"].append(
+                f"Blocked unsafe MX exchange before SMTP connect: {sanitize_protocol_text(mx_err)}"
+            )
+        else:
+            server: Optional[smtplib.SMTP] = None
+            try:
+                server = smtplib.SMTP(timeout=timeout)
+                code, _msg = server.connect(primary_mx, 25)
+                result["smtp_reachable"] = (200 <= code < 300)
+                result["details"].append(f"Connected to {sanitize_protocol_text(primary_mx)}: code {code}")
 
-            server.ehlo_or_helo_if_needed()
-            if hasattr(server, "has_extn"):
-                result["supports_starttls"] = bool(server.has_extn("starttls"))
-            if recipient:
-                server.mail("audit@example.com")
-                rcpt_code, _rcpt_msg = server.rcpt(recipient)
-                result["recipient_valid"] = (200 <= rcpt_code < 300)
-                result["details"].append(f"Recipient probe ({recipient}): code {rcpt_code}")
-        except Exception as exc:
-            safe_err = sanitize_protocol_text(str(exc))
-            result["details"].append(f"Connection error to {sanitize_protocol_text(primary_mx)}: {safe_err}")
-        finally:
-            if server is not None:
-                try:
-                    server.quit()
-                except Exception as quit_exc:
-                    logger.debug("SMTP quit failed: %s", quit_exc)
+                server.ehlo_or_helo_if_needed()
+                if hasattr(server, "has_extn"):
+                    result["supports_starttls"] = bool(server.has_extn("starttls"))
+                if recipient:
+                    server.mail("audit@example.com")
+                    rcpt_code, _rcpt_msg = server.rcpt(recipient)
+                    result["recipient_valid"] = (200 <= rcpt_code < 300)
+                    result["details"].append(f"Recipient probe ({recipient}): code {rcpt_code}")
+            except Exception as exc:
+                safe_err = sanitize_protocol_text(str(exc))
+                result["details"].append(f"Connection error to {sanitize_protocol_text(primary_mx)}: {safe_err}")
+            finally:
+                if server is not None:
                     try:
-                        server.close()
-                    except Exception as close_exc:
-                        logger.debug("SMTP close failed: %s", close_exc)
+                        server.quit()
+                    except Exception as quit_exc:
+                        logger.debug("SMTP quit failed: %s", quit_exc)
+                        try:
+                            server.close()
+                        except Exception as close_exc:
+                            logger.debug("SMTP close failed: %s", close_exc)
 
     posture = evaluate_email_auth_posture(
         spf_record=spf_record,

@@ -12,7 +12,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
 
-from network_protocol_auditor.tools._privacy import sanitize_protocol_text
+from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
+    sanitize_protocol_text,
+)
+from network_protocol_auditor.tools._ssrf import validate_positive_timeout
 
 try:
     import dns.resolver
@@ -41,12 +45,34 @@ def reverse_ip_octets(ip_str: str) -> str:
     return ".".join(reversed(str(addr).split(".")))
 
 
+_DNSBL_LOOPBACK_NET = ipaddress.IPv4Network("127.0.0.0/8")
+_DNSBL_POLICY_CODES = frozenset({"127.255.255.252", "127.255.255.254", "127.255.255.255"})
+
+
+def _is_valid_dnsbl_listing(ips: List[str]) -> tuple[bool, Optional[str]]:
+    """Validate RFC 5782 127.0.0.0/8 DNSBL answers and distinguish policy/hijack responses."""
+    valid_hits = False
+    for raw_ip in ips:
+        tok = str(raw_ip or "").strip()
+        try:
+            addr = ipaddress.IPv4Address(tok)
+        except ipaddress.AddressValueError:
+            return False, sanitize_protocol_text(f"Non-IPv4 DNSBL response: {tok}")
+        if addr not in _DNSBL_LOOPBACK_NET:
+            return False, sanitize_protocol_text(f"Non-127/8 DNSBL response: {tok}")
+        if tok in _DNSBL_POLICY_CODES:
+            return False, f"Policy block response ({tok})"
+        valid_hits = True
+    return valid_hits, None
+
+
 def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 3.0) -> Dict[str, Any]:
-    """Perform a single thread-safe DNSBL A-record lookup."""
+    """Perform a single thread-safe DNSBL A-record lookup with RFC 5782 127/8 verification."""
     query_host = f"{reversed_ip}.{zone}"
     start_time = time.perf_counter()
     listed = False
     resolved_ips: List[str] = []
+    status_error: Optional[str] = None
 
     use_dnspython = DNS_AVAILABLE and (socket.gethostbyname_ex is _ORIG_GETHOSTBYNAME_EX)
     try:
@@ -55,22 +81,25 @@ def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 3.0) -> Dic
             resolver.lifetime = timeout
             answers = resolver.resolve(query_host, "A")
             resolved_ips = [rdata.to_text() for rdata in answers]
-            listed = len(resolved_ips) > 0
         else:
             answers = socket.gethostbyname_ex(query_host)
             resolved_ips = list(answers[2])
-            listed = len(resolved_ips) > 0
+        if resolved_ips:
+            listed, status_error = _is_valid_dnsbl_listing(resolved_ips)
     except Exception:
         listed = False
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-    return {
+    payload: Dict[str, Any] = {
         "zone": zone,
         "query_host": query_host,
         "listed": listed,
-        "resolved_addresses": resolved_ips,
+        "resolved_addresses": [sanitize_protocol_text(ip) for ip in resolved_ips],
         "response_time_ms": round(elapsed_ms, 2),
     }
+    if status_error:
+        payload["error"] = status_error
+    return payload
 
 
 def execute_dnsbl_reputation_scanner(
@@ -80,18 +109,21 @@ def execute_dnsbl_reputation_scanner(
     max_workers: int = 6
 ) -> Dict[str, Any]:
     """Execute concurrent DNSBL reputation audit for the given IPv4 address."""
-    raw_ip = ip or ""
-    low_ip = raw_ip.lower()
-    if any(ch in raw_ip for ch in ("\r", "\n", "\x00")) or "%0d" in low_ip or "%0a" in low_ip or "%00" in low_ip:
+    timeout = validate_positive_timeout(timeout)
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+        raise ValueError("max_workers must be an integer.")
+    if not isinstance(ip, str) or has_control_chars(ip):
         raise ValueError("Target IP must not contain control characters.")
-    clean_ip = raw_ip.strip()
+    clean_ip = ip.strip()
     rev_ip = reverse_ip_octets(clean_ip)
     raw_zones = blocklists if blocklists is not None else DEFAULT_BLOCKLISTS
-    zones = [
-        z.strip().strip(".")
-        for z in raw_zones
-        if isinstance(z, str) and z.strip().strip(".") and not any(ch in z for ch in ("\r", "\n", "\x00", " "))
-    ] or list(DEFAULT_BLOCKLISTS)
+    zones = list(
+        dict.fromkeys(
+            z.strip().strip(".").lower()
+            for z in raw_zones
+            if isinstance(z, str) and z.strip().strip(".") and not has_control_chars(z) and " " not in z
+        )
+    ) or list(DEFAULT_BLOCKLISTS)
 
     workers = max(1, min(int(max_workers), 32))
     results: List[Dict[str, Any]] = []

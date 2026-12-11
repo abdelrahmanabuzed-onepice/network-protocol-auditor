@@ -16,36 +16,21 @@ import time
 from typing import Any, Dict, List, Optional
 
 from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
     redact_public_ips_in_text,
     redact_target_ip,
 )
+from network_protocol_auditor.tools._ssrf import (
+    validate_positive_timeout,
+    validate_ssrf_host,
+)
 
 logger = logging.getLogger(__name__)
-_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
-_ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
-_EC2_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
 
 
 def _is_blocked_tunnel_host(host: str) -> Optional[str]:
     """Reject CR/LF/NUL, encoded control bytes, cloud IMDS hosts, and unspecified wildcard IPs."""
-    raw = host or ""
-    low_raw = raw.lower()
-    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
-        return "Host contains forbidden control characters (CRLF/NUL)."
-    clean = raw.strip().strip("[]").rstrip(".").lower()
-    if not clean:
-        return "Host cannot be empty."
-    if clean in _BLOCKED_METADATA_HOSTS or clean.endswith((".internal", ".onion")):
-        return f"Blocked cloud metadata or restricted host: {clean}"
-    try:
-        addr = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_unspecified or addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS:
-        return f"Blocked link-local metadata or unspecified IP target: {redact_target_ip(clean)}"
-    return None
+    return validate_ssrf_host(host)
 
 
 def _recv_exact(sock: socket.socket, count: int) -> bytes:
@@ -71,10 +56,10 @@ def execute_socks5_proxy_rotator_probe(
     timeout: float = 5.0,
 ) -> Dict[str, Any]:
     """Probe SOCKS5 proxy handshake, authentication, bound egress address, and IPv4/IPv6 tunnel."""
-    for field_val in (proxy_host or "", target_host or ""):
+    for field_val in (proxy_host, target_host):
         guard_err = _is_blocked_tunnel_host(field_val)
         if guard_err:
-            is_ctl = "control characters" in guard_err
+            is_ctl = "control characters" in guard_err or "non-empty string" in guard_err
             return {
                 "proxy_host": "[INVALID]" if is_ctl else redact_target_ip(proxy_host),
                 "proxy_port": proxy_port,
@@ -104,9 +89,27 @@ def execute_socks5_proxy_rotator_probe(
         "error": None,
     }
 
-    if not (1 <= proxy_port <= 65535) or not (1 <= target_port <= 65535):
+    if (
+        isinstance(proxy_port, bool)
+        or isinstance(target_port, bool)
+        or not isinstance(proxy_port, int)
+        or not isinstance(target_port, int)
+        or not (1 <= proxy_port <= 65535)
+        or not (1 <= target_port <= 65535)
+    ):
         result["error"] = "Ports must be between 1 and 65535."
         return result
+
+    try:
+        timeout = validate_positive_timeout(timeout)
+    except ValueError as exc:
+        result["error"] = str(exc)
+        return result
+
+    for cred_val in (username, password):
+        if cred_val is not None and has_control_chars(cred_val):
+            result["error"] = "SOCKS5 username and password must be strings without control characters."
+            return result
 
     t_start = time.perf_counter()
     clean_proxy = proxy_host.strip().strip("[]")

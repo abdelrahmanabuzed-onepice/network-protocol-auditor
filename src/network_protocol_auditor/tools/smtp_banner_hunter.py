@@ -5,12 +5,23 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import logging
+import re
 import socket
 import ssl
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
+
+from network_protocol_auditor.tools._privacy import (
+    redact_public_ips_in_text,
+    redact_target_ip,
+    sanitize_protocol_text,
+)
+from network_protocol_auditor.tools._ssrf import (
+    validate_positive_timeout,
+    validate_ssrf_host,
+)
 
 _BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
 _ALIBABA_IMDS_IP = ipaddress.IPv4Address("100.100.100.200")
@@ -22,34 +33,21 @@ _MAIL_PROXY_VENDORS = (
     ("bitdefender", "Bitdefender TLS Shield"),
     ("eset", "ESET Mail Security"),
 )
-
-
-def _validate_smtp_target_and_port(target: str, port: int) -> None:
-    """Reject CR/LF/NUL injection, out-of-range TCP ports, and cloud metadata SSRF targets."""
-    raw = target or ""
-    low_raw = raw.lower()
-    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
-        raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
-    if isinstance(port, bool) or not (1 <= int(port) <= 65535):
-        raise ValueError(f"SMTP port out of range 1..65535: {port!r}")
-    clean = raw.strip().strip("[]").rstrip(".").lower()
-    if not clean:
-        raise ValueError("Target host cannot be empty.")
-    if clean in _BLOCKED_METADATA_HOSTS or clean.endswith((".internal", ".onion")):
-        raise ValueError(f"Refusing cloud metadata or restricted target: {clean}")
-    try:
-        addr = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_unspecified or addr.is_link_local or addr == _ALIBABA_IMDS_IP or addr == _EC2_IPV6_IMDS:
-        raise ValueError(f"Refusing link-local metadata or unspecified IP target: {redact_target_ip(clean)}")
-
-from network_protocol_auditor.tools._privacy import (
-    redact_public_ips_in_text,
-    redact_target_ip,
+_WEAK_TLS_CIPHER_RE = re.compile(
+    r"(?:^|[-_])(?:EXP(?:ORT)?|ADH|AECDH|RC2|RC4|DES(?:[-_]CBC3)?|3DES|NULL|MD5)(?:$|[-_])",
+    re.IGNORECASE,
 )
+
+
+def _validate_smtp_target_and_port(target: str, port: int, timeout: float = 3.0) -> float:
+    """Reject CR/LF/NUL injection, out-of-range TCP ports, invalid timeout, and SSRF targets."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"SMTP port out of range 1..65535: {port!r}")
+    validated_timeout = validate_positive_timeout(timeout)
+    err = validate_ssrf_host(target)
+    if err:
+        raise ValueError(err)
+    return validated_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +84,7 @@ def harvest_single_banner(
     probe_starttls: bool = False,
 ) -> Dict[str, Any]:
     """Capture initial SMTP banner greeting and optionally probe EHLO/STARTTLS capabilities."""
-    _validate_smtp_target_and_port(target, port)
+    timeout = _validate_smtp_target_and_port(target, port, timeout=timeout)
 
     start_time = time.perf_counter()
     clean_target = target.strip().strip("[]")
@@ -130,7 +128,12 @@ def harvest_single_banner(
                     if starttls_resp.startswith("220"):
                         ctx = ssl.create_default_context()
                         try:
-                            with ctx.wrap_socket(sock, server_hostname=clean_target) as tls_sock:
+                            lit_sni = clean_target.split("%", 1)[0]
+                            try:
+                                tls_server_name = str(ipaddress.ip_address(lit_sni))
+                            except ValueError:
+                                tls_server_name = clean_target
+                            with ctx.wrap_socket(sock, server_hostname=tls_server_name) as tls_sock:
                                 tls_version = tls_sock.version()
                                 cipher_info = tls_sock.cipher()
                                 tls_cipher = cipher_info[0] if cipher_info else None
@@ -147,13 +150,23 @@ def harvest_single_banner(
                                         break
                                 if tls_version in ("TLSv1", "TLSv1.0", "TLSv1.1", "SSLv3"):
                                     security_notes.append(f"Deprecated STARTTLS protocol negotiated: {tls_version}")
-                                if tls_cipher and any(w in tls_cipher.upper() for w in ("RC4", "DES", "3DES", "MD5", "NULL", "EXP")):
+                                if tls_cipher and _WEAK_TLS_CIPHER_RE.search(tls_cipher):
                                     security_notes.append(f"Weak STARTTLS cipher negotiated: {tls_cipher}")
+                                try:
+                                    tls_sock.sendall(b"QUIT\r\n")
+                                except OSError:
+                                    pass
                         except ssl.SSLCertVerificationError as ver_exc:
                             tls_verified = False
                             security_notes.append(
                                 redact_public_ips_in_text(f"STARTTLS certificate verification failed: {ver_exc}")
                             )
+                else:
+                    try:
+                        sock.sendall(b"QUIT\r\n")
+                    except OSError:
+                        pass
+            else:
                 try:
                     sock.sendall(b"QUIT\r\n")
                 except OSError:
@@ -213,9 +226,16 @@ def execute_smtp_banner_hunter(
     probe_starttls: bool = False,
 ) -> Dict[str, Any]:
     """Harvest banners across multiple candidate targets concurrently."""
+    if not targets:
+        raise ValueError("Target list must not be empty.")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+        raise ValueError("max_workers must be an integer.")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"SMTP port out of range 1..65535: {port!r}")
+    timeout = validate_positive_timeout(timeout)
     results: List[Dict[str, Any]] = []
 
-    workers = min(max(1, int(max_workers)), max(1, len(targets)), 32)
+    workers = min(max(1, max_workers), len(targets), 32)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(harvest_single_banner, tgt, port, timeout, probe_starttls): tgt
@@ -251,13 +271,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_smtp_banner_hunter(
-        targets=args.targets,
-        port=args.port,
-        timeout=args.timeout,
-        max_workers=args.workers,
-        probe_starttls=args.tls,
-    )
+    try:
+        res = execute_smtp_banner_hunter(
+            targets=args.targets,
+            port=args.port,
+            timeout=args.timeout,
+            max_workers=args.workers,
+            probe_starttls=args.tls,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"SMTP banner hunter error: {sanitize_protocol_text(str(exc))}\n")
+        return 1
     print(f"Total Targets Probed: {res['total_probed']} (Port {res['port']})")
     print(f"Valid Banners Captured: {res['successful_count']}")
     for r in res["results"]:

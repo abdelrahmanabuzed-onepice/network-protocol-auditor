@@ -18,32 +18,24 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
-_IMDS_V4_NET = ipaddress.ip_network("169.254.0.0/16")
-_IMDS_EC2_V6 = ipaddress.ip_address("fd00:ec2::254")
-_ALIBABA_IMDS_IP = ipaddress.ip_address("100.100.100.200")
-
-
-def _is_blocked_metadata_or_unspecified_ip(ip_str: str) -> bool:
-    """Return True for link-local IMDS, EC2/Alibaba metadata, or unspecified wildcard IPs."""
-    clean = (ip_str or "").strip().strip("[]").split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(clean)
-    except ValueError:
-        return False
-    mapped = getattr(addr, "ipv4_mapped", None)
-    if mapped is not None:
-        addr = mapped
-    if addr.is_unspecified or addr.is_link_local:
-        return True
-    if isinstance(addr, ipaddress.IPv4Address):
-        return addr in _IMDS_V4_NET or addr == _ALIBABA_IMDS_IP
-    return addr == _IMDS_EC2_V6
-
 from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
     redact_target_ip,
     sanitize_protocol_text,
 )
+from network_protocol_auditor.tools._ssrf import (
+    is_blocked_ssrf_ip,
+    validate_bounded_int,
+    validate_positive_timeout,
+    validate_ssrf_host,
+)
+
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+
+
+def _is_blocked_metadata_or_unspecified_ip(ip_str: str) -> bool:
+    """Return True for link-local IMDS, EC2/Alibaba metadata, multicast, or unspecified IPs."""
+    return is_blocked_ssrf_ip(ip_str)
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +118,14 @@ def evaluate_http_tls_posture(
     findings: List[str] = []
     weak_tls = bool(tls_version and tls_version.upper() in {"SSLV2", "SSLV3", "TLSV1", "TLSV1.0", "TLSV1.1"})
     cert_expired = (cert_days_remaining <= 0) if cert_days_remaining is not None else None
+    cors_origin_clean = str(header_posture.get("cors_allow_origin") or "").strip().lower()
     cors_wildcard_credentials = (
-        header_posture.get("cors_allow_origin") == "*"
+        cors_origin_clean == "*"
         and header_posture.get("cors_allow_credentials") is True
+    )
+    cors_null_origin = cors_origin_clean == "null"
+    cors_null_credentials = (
+        cors_null_origin and header_posture.get("cors_allow_credentials") is True
     )
     hsts_missing_on_https = scheme == "https" and not header_posture.get("hsts_present")
 
@@ -159,6 +156,12 @@ def evaluate_http_tls_posture(
     if cors_wildcard_credentials:
         score -= 25
         findings.append("Unsafe CORS policy: Access-Control-Allow-Origin: * with Allow-Credentials: true.")
+    elif cors_null_credentials:
+        score -= 25
+        findings.append("Unsafe CORS policy: Access-Control-Allow-Origin: null with Allow-Credentials: true.")
+    elif cors_null_origin:
+        score -= 10
+        findings.append("Permissive CORS policy: Access-Control-Allow-Origin: null trusts opaque origins.")
     if header_posture.get("csp_unsafe"):
         score -= 10
         findings.append("Weak CSP policy: permits 'unsafe-inline' or 'unsafe-eval'.")
@@ -186,6 +189,8 @@ def evaluate_http_tls_posture(
         "weak_tls": weak_tls,
         "cert_expired": cert_expired,
         "cors_wildcard_credentials": cors_wildcard_credentials,
+        "cors_null_origin": cors_null_origin,
+        "cors_null_credentials": cors_null_credentials,
         "hsts_missing_on_https": hsts_missing_on_https,
         "findings": findings,
     }
@@ -197,7 +202,16 @@ def _strip_url_userinfo(raw_url: str) -> str:
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        parsed_port = None
+    if parsed_port is not None:
+        netloc = f"{host}:{parsed_port}"
+    elif parsed.netloc and "@" in parsed.netloc:
+        netloc = parsed.netloc.rsplit("@", 1)[1]
+    else:
+        netloc = host or parsed.netloc
     out = f"{parsed.scheme}://{netloc}{parsed.path or '/'}"
     if parsed.query:
         out += f"?{parsed.query}"
@@ -212,11 +226,16 @@ def execute_http_latency_sla_monitor(
     max_bytes: int = 2_097_152,
 ) -> Dict[str, Any]:
     """Measure detailed HTTP latency breakdown, TLS metadata, and SLA thresholds."""
+    if not isinstance(url, str):
+        raise ValueError("Target URL must be a string.")
     # Validate raw input before urlparse/urlsplit, because Python 3.11+ silently strips \r/\n/\t.
-    low_raw = url.lower()
-    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
-        raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
+    if has_control_chars(url):
+        raise ValueError("URL host and path must not contain CR/LF/TAB/NUL control characters.")
 
+    sla_total_ms = validate_positive_timeout(sla_total_ms, "sla_total_ms")
+    sla_ttfb_ms = validate_positive_timeout(sla_ttfb_ms, "sla_ttfb_ms")
+    timeout = validate_positive_timeout(timeout)
+    max_bytes = validate_bounded_int(max_bytes, "max_bytes", minimum=1, maximum=50 * 1024 * 1024)
     raw_stripped = url.strip()
     if "://" in raw_stripped:
         raw_scheme = raw_stripped.split("://", 1)[0].strip().lower()
@@ -230,7 +249,13 @@ def execute_http_latency_sla_monitor(
     parsed = urlparse(clean_url)
     scheme = parsed.scheme.lower()
     hostname = parsed.hostname or "localhost"
-    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(sanitize_protocol_text(f"Invalid port in target URL: {exc}")) from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise ValueError(f"TCP port out of range (1..65535): {parsed_port}")
+    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
     path = parsed.path if parsed.path else "/"
     if parsed.query:
         path += f"?{parsed.query}"
@@ -239,9 +264,9 @@ def execute_http_latency_sla_monitor(
         raise ValueError("URL host and path must not contain CR/LF/NUL control characters.")
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme {scheme!r}; only http/https allowed.")
-    clean_host_check = hostname.strip().strip("[]").rstrip(".").lower()
-    if clean_host_check in _BLOCKED_METADATA_HOSTS or clean_host_check.endswith((".internal", ".onion")) or _is_blocked_metadata_or_unspecified_ip(clean_host_check):
-        raise ValueError(f"Refusing cloud metadata, restricted, or unspecified HTTP target: {redact_target_ip(clean_host_check)}")
+    host_err = validate_ssrf_host(hostname)
+    if host_err or _is_blocked_metadata_or_unspecified_ip(hostname):
+        raise ValueError(f"Refusing cloud metadata, restricted, or unspecified HTTP target: {redact_target_ip(hostname)}")
 
     safe_host = redact_target_ip(hostname)
     safe_url = sanitize_protocol_text(clean_url)
@@ -281,9 +306,11 @@ def execute_http_latency_sla_monitor(
         # Phase 1: DNS Lookup
         t_dns_start = time.perf_counter()
         addr_info = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        for info in addr_info:
+            cand_ip = str(info[4][0])
+            if _is_blocked_metadata_or_unspecified_ip(cand_ip):
+                raise ValueError(f"Resolved IP {redact_target_ip(cand_ip)} is blocked by cloud metadata/unspecified guard.")
         family, socktype, proto, _canonname, sockaddr = addr_info[0]
-        if _is_blocked_metadata_or_unspecified_ip(str(sockaddr[0])):
-            raise ValueError(f"Resolved IP {redact_target_ip(str(sockaddr[0]))} is blocked by cloud metadata/unspecified guard.")
         metrics["dns_lookup_ms"] = round((time.perf_counter() - t_dns_start) * 1000.0, 2)
 
         # Phase 2: TCP Connect
@@ -297,8 +324,13 @@ def execute_http_latency_sla_monitor(
         # Phase 3: TLS Handshake (if HTTPS)
         if scheme == "https":
             ctx = ssl.create_default_context()
+            lit_sni = hostname.strip("[]").split("%", 1)[0]
+            try:
+                tls_server_name = str(ipaddress.ip_address(lit_sni))
+            except ValueError:
+                tls_server_name = hostname
             t_tls_start = time.perf_counter()
-            conn_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+            conn_sock = ctx.wrap_socket(raw_sock, server_hostname=tls_server_name)
             metrics["tls_handshake_ms"] = round((time.perf_counter() - t_tls_start) * 1000.0, 2)
             metrics["tls_version"] = conn_sock.version()
             cipher_info = conn_sock.cipher()

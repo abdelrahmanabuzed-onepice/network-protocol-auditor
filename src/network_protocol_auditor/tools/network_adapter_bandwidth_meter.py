@@ -9,6 +9,12 @@ import time
 import argparse
 from typing import Dict, Any, Optional, List
 
+from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
+    sanitize_protocol_text,
+)
+from network_protocol_auditor.tools._ssrf import validate_positive_timeout
+
 try:
     import psutil
     PSUTIL_AVAILABLE = True
@@ -21,6 +27,13 @@ def execute_network_adapter_bandwidth_meter(
     interval: float = 1.0
 ) -> Dict[str, Any]:
     """Sample network I/O delta counters across network interfaces."""
+    interval = validate_positive_timeout(interval, "interval")
+    if interval > 60.0:
+        raise ValueError(f"Sampling interval exceeds maximum bound (60s): {interval}")
+    if interface is not None:
+        if not isinstance(interface, str) or has_control_chars(interface):
+            raise ValueError("Interface name must be a clean string without control characters.")
+
     if not PSUTIL_AVAILABLE:
         return {
             "error": "psutil library required for network adapter metrics.",
@@ -100,20 +113,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_network_adapter_bandwidth_meter(
-        interface=args.interface,
-        interval=args.interval,
-    )
-    if res.get("error"):
-        print(f"Error: {res['error']}")
-        return 0
+    try:
+        res = execute_network_adapter_bandwidth_meter(
+            interface=args.interface,
+            interval=args.interval,
+        )
+        if res.get("error"):
+            print(f"Error: {res['error']}")
+            return 0
 
-    print(f"Sampled {res['adapters_sampled']} adapter(s) over {res['sampling_interval_seconds']}s:")
-    print(f"Total Network Throughput: {res['total_throughput_kb_sec']} KB/s")
-    for iface, data in res["interfaces"].items():
-        if data["bytes_sent_sec"] > 0 or data["bytes_recv_sec"] > 0 or args.interface:
-            print(f"  [{iface}] TX: {data['kb_sent_sec']} KB/s | RX: {data['kb_recv_sec']} KB/s | Pkt RX/s: {data['packets_recv_sec']}")
-    return 0
+        print(f"Sampled {res['adapters_sampled']} adapter(s) over {res['sampling_interval_seconds']}s:")
+        print(f"Total Network Throughput: {res['total_throughput_kb_sec']} KB/s")
+        for iface, data in res["interfaces"].items():
+            if data["bytes_sent_sec"] > 0 or data["bytes_recv_sec"] > 0 or args.interface:
+                print(f"  [{iface}] TX: {data['kb_sent_sec']} KB/s | RX: {data['kb_recv_sec']} KB/s | Pkt RX/s: {data['packets_recv_sec']}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"Bandwidth meter error: {sanitize_protocol_text(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":

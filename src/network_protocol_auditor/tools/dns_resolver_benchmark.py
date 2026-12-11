@@ -10,6 +10,16 @@ import socket
 import argparse
 from typing import List, Dict, Any, Optional
 
+from network_protocol_auditor.tools._privacy import (
+    has_control_chars,
+    sanitize_protocol_text,
+)
+from network_protocol_auditor.tools._ssrf import (
+    validate_bounded_int,
+    validate_positive_timeout,
+    validate_ssrf_host,
+)
+
 try:
     import dns.resolver
     DNS_AVAILABLE = True
@@ -34,6 +44,17 @@ def benchmark_single_resolver(
     timeout: float = 2.0
 ) -> Dict[str, Any]:
     """Benchmark a single resolver over multiple iterations."""
+    if not isinstance(name, str) or not name.strip() or has_control_chars(name):
+        raise ValueError("Resolver name must be a non-empty string without control characters.")
+    ip_err = validate_ssrf_host(ip)
+    if ip_err:
+        raise ValueError(f"Invalid resolver target: {ip_err}")
+    domain_err = validate_ssrf_host(domain)
+    if domain_err:
+        raise ValueError(f"Invalid benchmark domain: {domain_err}")
+    iterations = validate_bounded_int(iterations, "iterations", minimum=1, maximum=50)
+    timeout = validate_positive_timeout(timeout)
+
     latencies: List[float] = []
     failures = 0
 
@@ -93,7 +114,15 @@ def execute_dns_resolver_benchmark(
     timeout: float = 2.0
 ) -> Dict[str, Any]:
     """Execute latency benchmark across target resolvers."""
+    domain_err = validate_ssrf_host(domain)
+    if domain_err:
+        raise ValueError(f"Invalid benchmark domain: {domain_err}")
+    iterations = validate_bounded_int(iterations, "iterations", minimum=1, maximum=50)
+    timeout = validate_positive_timeout(timeout)
+
     targets = resolvers if resolvers is not None else DEFAULT_RESOLVERS
+    if not isinstance(targets, dict) or not targets:
+        raise ValueError("Resolvers mapping must be a non-empty dictionary.")
     benchmark_results: List[Dict[str, Any]] = []
 
     for name, ip in targets.items():
@@ -133,17 +162,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_dns_resolver_benchmark(
-        domain=args.domain,
-        iterations=args.iterations,
-        timeout=args.timeout
-    )
-    print(f"Target Domain: {res['target_domain']}")
-    print(f"Fastest Resolver: {res['fastest_resolver']}")
-    for rank, entry in enumerate(res["rankings"], start=1):
-        avg_str = f"{entry['avg_ms']} ms" if entry['avg_ms'] is not None else "FAILED"
-        print(f"  {rank}. {entry['name']} ({entry['ip']}): avg={avg_str} (success: {entry['successful_responses']}/{entry['queries_sent']})")
-    return 0
+    try:
+        res = execute_dns_resolver_benchmark(
+            domain=args.domain,
+            iterations=args.iterations,
+            timeout=args.timeout
+        )
+        print(f"Target Domain: {res['target_domain']}")
+        print(f"Fastest Resolver: {res['fastest_resolver']}")
+        for rank, entry in enumerate(res["rankings"], start=1):
+            avg_str = f"{entry['avg_ms']} ms" if entry['avg_ms'] is not None else "FAILED"
+            print(f"  {rank}. {entry['name']} ({entry['ip']}): avg={avg_str} (success: {entry['successful_responses']}/{entry['queries_sent']})")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"DNS benchmark error: {sanitize_protocol_text(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":
