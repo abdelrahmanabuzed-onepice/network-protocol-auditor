@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Archived / Consolidated Repository**
+>
+> This repository has been **archived and consolidated** as part of the 2026 portfolio cleanup and is no longer actively maintained.
+>
+> **Truthful Scope:** Legacy **10-tool Python network diagnostics CLI and library** (`netprotocol-cli`) covering SMTP auth/banner checks, DNSBL/DNS queries, HTTP/TLS timing, SOCKS5 probing, TCP socket probes, ICMP ping jitter, interface bandwidth, and offline PCAP inspection.
+>
+> **Replaced By Active, Maintained Repositories:**
+> - [`netsentinel-command`](https://github.com/abdelrahmanabuzed-onepice/netsentinel-command) — https://github.com/abdelrahmanabuzed-onepice/netsentinel-command
+> - [`network-intel-suite`](https://github.com/abdelrahmanabuzed-onepice/network-intel-suite) — https://github.com/abdelrahmanabuzed-onepice/network-intel-suite
+
 # Network Protocol Auditor
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
